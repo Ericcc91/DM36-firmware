@@ -1,0 +1,121 @@
+diff --git a/core/stubentry/stub_entry.c b/core/stubentry/stub_entry.c
+index c91aa03..b6987a1 100644
+--- a/core/stubentry/stub_entry.c
++++ b/core/stubentry/stub_entry.c
+@@ -46,17 +46,17 @@ static bool enter_pending;
+ static uint32_t enter_addr;
+ 
+ // Replace the screen so it does not sit on a stale frame while the monitor runs: the boot splash with a "connected"
+-// message. Uses the UI's own ui_draw_splash, then flushes with the board's display (as the boot path does). The host
++// message. Use the built-in artwork so a custom boot image cannot hide either loader instruction. The host
+ // link task outranks the UI task and the flush is synchronous (one board bit-bangs its ST7567, another writes the LCDC
+-// polled), so the frame is on the panel before the caller masks interrupts. ui_draw_splash writes only the visible rows,
++// polled), so the frame is on the panel before the caller masks interrupts. The banner writes only the visible rows,
+ // which sit clear of the loaded image on every board (a codec window, or the oversized frame buffer's head)
+ static void show_banner(void)
+ {
+ 	if (board.display == NULL || gfx_framebuffer() == NULL || gfx_width() <= 0) {
+ 		return;
+ 	}
+-	ui_draw_splash(board.name, RFOUNDRY_RELEASE[0] != '\0' ? RFOUNDRY_RELEASE : RFOUNDRY_GIT, tr(STUB_ENTRY_LINE1),
+-		       tr(STUB_ENTRY_LINE2));
++	ui_draw_builtin_splash(board.name, RFOUNDRY_RELEASE[0] != '\0' ? RFOUNDRY_RELEASE : RFOUNDRY_GIT,
++			       tr(STUB_ENTRY_LINE1), tr(STUB_ENTRY_LINE2));
+ 	gfx_flush();
+ 	// Full backlight: the UI's idle timeout may have dimmed or switched it off, and the UI never runs again while the
+ 	// monitor has the radio, so the splash would otherwise sit on a dark panel
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index a23b930..a31f5c3 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1429,8 +1429,13 @@ void ui_draw_user_splash(const char *board_name, const char *version, const char
+ 	if (draw_user_image())
+ 		return;
+ #endif
++	ui_draw_builtin_splash(board_name, version, line1, line2);
++}
++
++void ui_draw_builtin_splash(const char *board_name, const char *version, const char *line1, const char *line2)
++{
+ #if CONFIG_UI_KAWAII
+-	// The startup photo belongs to the radio, regardless of its saved Home style.
++	// Use the same built-in photo at startup and on entry to the PC loader in every Home style.
+ 	if (ui_style_available()) {
+ 		kawaii_boot(board_name, version, line1, line2);
+ 		return;
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index f4ed8e7..929251b 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -297,6 +297,8 @@ bool ui_list_body_fits(const ui_state_t *s, const ui_list_t *l);
+ 
+ // The boot screen: the mark, the name, the owner's two boot text lines (empty: left out), board and version
+ void ui_draw_splash(const char *board_name, const char *version, const char *line1, const char *line2);
++// Built-in artwork only. The loader must keep both status lines visible and avoid codeplug reads.
++void ui_draw_builtin_splash(const char *board_name, const char *version, const char *line1, const char *line2);
+ void ui_draw_user_splash(const char *board_name, const char *version, const char *line1, const char *line2);
+ void ui_draw_home(const radio_view_t *v, const ui_state_t *s);
+ void ui_classic_recent_reset(void);
+diff --git a/docs/spec/stub-entry.md b/docs/spec/stub-entry.md
+index 001fb1a..8c8243f 100644
+--- a/docs/spec/stub-entry.md
++++ b/docs/spec/stub-entry.md
+@@ -87,6 +87,9 @@ bytes, so a stub upload can't key the radio.
+ The transmit check reads only the radio core's state (`radio_get_state`), not the whole view, so the check fits the
+ host link task's stack in a build without the debug link.
+ 
++The loader banner uses the built-in startup artwork on supported color displays and the plain splash elsewhere.
++It skips any codeplug image so both translated loader messages remain visible, with no external flash reads.
++
+ ## 5. Cost
+ 
+ Default builds (debug link on), against a build without the stub entry:
+diff --git a/docs/user/02-installing.md b/docs/user/02-installing.md
+index 594a9e4..fabbde5 100644
+--- a/docs/user/02-installing.md
++++ b/docs/user/02-installing.md
+@@ -156,6 +156,9 @@ Start the radio normally with RadioFoundry running and choose **Update** in the
+ 3. **Save a backup first** is optional and off. An update keeps the channels, settings, calibration and codec.
+ 4. Press **Update**. The installer builds the image, writes it and checks the version.
+ 
++The firmware currently running on the radio draws the loader screen. On supported color screens, the built-in
++cat photo appears above the connection and exit instructions, even with a different startup image saved.
++
+ The radio goes straight from RadioFoundry into the loader: no keys to hold, no stock file. The codeplug and the settings
+ stay: they live in flash that updating never touches. **Install** still works on a radio that runs RadioFoundry, with
+ every question asked.
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 64fa60f..e2cd8a6 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4252,7 +4252,7 @@ static bool run_token(char *t, char *err, size_t len)
+ 	}
+ 	if (strcmp(t, "splash") == 0) {		// the boot screen (last in a script: nothing redraws over it)
+ 		if (arg != NULL && strcmp(arg, "loader") == 0) {	// the stub entry's (stub_entry.c show_banner)
+-			ui_draw_splash(board.name, "a1b2c3d4", tr(STUB_ENTRY_LINE1), tr(STUB_ENTRY_LINE2));
++			ui_draw_builtin_splash(board.name, "a1b2c3d4", tr(STUB_ENTRY_LINE1), tr(STUB_ENTRY_LINE2));
+ 			return true;
+ 		}
+ 		char l1[17], l2[17];
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 5caa86c..1491ce9 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3170,10 +3170,16 @@ static void bubble_checks(void)
+ 				printf("FAIL startup photo on %s with style %u: %s\n", sizes[g], startup_styles[i], err);
+ 				fails++;
+ 			}
++			if (!sim_run("splash:loader expect:hides=Foundry expect:shows=PC_Loader_Connected "
++			             "expect:shows=Power-cycle_to_exit expect:hides=Q0TEST expect:shows=a1b2c3d4",
++			             err, sizeof err) || gfx_get_pixel((gfx_width() - 192) / 2, 35) != 0xA534u) {
++				printf("FAIL loader photo on %s with style %u: %s\n", sizes[g], startup_styles[i], err);
++				fails++;
++			}
+ 		}
+ 	}
+ 	if (!fails)
+-		puts("Startup photo and owner text passed in Bubble and Classic styles");
++		puts("Startup and loader photos, owner text and loader instructions passed in Bubble and Classic styles");
+ 	if (!fails)
+ 		puts("Ten Bubble styles and Classic Pink passed on both screen geometries");
+ }

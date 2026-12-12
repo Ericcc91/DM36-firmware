@@ -54,7 +54,7 @@ class StandardReceiveTools(unittest.TestCase):
         *patches, sync_catalogs, make = [call.args for call in run.call_args_list]
         expected = ('weak-uhf-rx.patch', 'ui-bubble-palettes.patch', 'startup-cat.patch',
                     'tier3-control-replies.patch', 'night-shift-green.patch', 'ui-bubble-channels.patch',
-                    'ysf-wiresx-reply.patch', 'ysf-wiresx-soft-rx.patch')
+                    'ysf-wiresx-reply.patch', 'ysf-wiresx-soft-rx.patch', 'update-cat.patch')
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')

@@ -82,6 +82,13 @@ conservados. Esta revisión incluye pruebas de software; la comprobación en tu 
 El audio del auricular, su micrófono y el PTT Bluetooth necesitan completar la integración de hardware y no están
 habilitados en esta versión. Consulta [los detalles y las pruebas pendientes](docs/dm36-bluetooth.md).
 
+## Pantalla de actualización
+
+Al entrar en **PC Loader** desde el firmware, la foto del gato aparece en todos
+los temas junto con el estado de conexión y la indicación para salir. La pantalla
+la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
+PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
+
 ## WIRES-X
 
 En un canal o VFO YSF, abre **Menú rápido › 9 WX › Buscar nodo**. Usa **Conectar por ID** con los cinco dígitos
