@@ -475,6 +475,7 @@ def main():
 	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'tier3-control-replies.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'night-shift-green.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)

@@ -58,6 +58,10 @@ y se aplica en la siguiente pulsación de PTT. **Mic gain** sigue controlando el
 Para comparar con un Icom, empieza con **Low cut** y mantén el mismo nivel de micrófono;
 la mejora percibida debe comprobarse con el radio receptor.
 
+En **Settings → Display → Theme → Night Shift Green** (en español, **Noche (verde)**),
+el texto y los indicadores aparecen en verde sobre negro. Al cambiar de tema se recuperan
+los colores personalizados.
+
 En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo negro y texto y números
 naranjas. El tema también está disponible en la imagen DMR/FM. Los estados de alarma conservan
 sus indicadores de atención. Ambas opciones son voluntarias y conservan los valores anteriores
