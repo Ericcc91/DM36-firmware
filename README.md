@@ -82,6 +82,17 @@ conservados. Esta revisión incluye pruebas de software; la comprobación en tu 
 El audio del auricular, su micrófono y el PTT Bluetooth necesitan completar la integración de hardware y no están
 habilitados en esta versión. Consulta [los detalles y las pruebas pendientes](docs/dm36-bluetooth.md).
 
+## WIRES-X
+
+En un canal o VFO YSF, abre **Menú rápido › 9 WX › Buscar nodo**. Usa **Conectar por ID** con los cinco dígitos
+de la sala o **Desconectar** para cerrar el enlace. El nodo tiene que admitir WIRES-X por radio.
+
+Cada comando se envía una sola vez. El radio da al nodo unos 600 ms adicionales para sincronizarse y espera
+la respuesta hasta seis segundos después de terminar la transmisión. Si aparece **Desconectado** junto con el
+nombre del nodo, la consulta tuvo éxito y el nodo está libre. Si aparece **Sin respuesta**, verifica el indicativo
+YSF, las frecuencias y la desviación del nodo. El DG-ID de recepción 00 acepta respuestas de cualquier DG-ID.
+La interoperabilidad con nodos físicos sigue pendiente de prueba.
+
 ## Compilar
 
 ```sh

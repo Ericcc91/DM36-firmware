@@ -1,0 +1,455 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 4fae005..cdc5108 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -365,8 +365,7 @@ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	(void)ctx;
+ 	uint8_t expected = __atomic_load_n(&wx.expected, __ATOMIC_ACQUIRE);
+ 
+-	if (!f || !expected || (f->fich.sc != 0 && f->fich.sc != eng->cfg.rx_dgid &&
+-			       f->fich.sc != eng->cfg.tx_dgid)) {
++	if (!f || !expected) {
+ 		wx.rx.next = 0;
+ 		return;
+ 	}
+@@ -418,8 +417,13 @@ void radio_ysf_wx_refused(void)
+ 
+ void radio_ysf_wx_tick(uint32_t now_ms)
+ {
+-	if (wx.view.state != RADIO_WX_WAITING || wx.transmitting)
++	if (wx.view.state != RADIO_WX_WAITING)
+ 		return;
++	// air_tick calls us through the final TX tick, just before TX clear.
++	if (wx.transmitting) {
++		wx.started_ms = now_ms;
++		return;
++	}
+ 	if (__atomic_load_n(&wx.ready, __ATOMIC_ACQUIRE)) {
+ 		static const uint8_t states[] = {
+ 			[YSF_WX_OFFLINE] = RADIO_WX_OFFLINE,
+@@ -845,6 +849,7 @@ static bool ysf_tx_go(void)
+ 		return false;
+ 	if (wx.transmitting) {
+ 		wx.staged = false;
++		wx.rx.next = 0;  // half duplex, discard any partial reply from a previous request
+ 		__atomic_store_n(&wx.expected, wx.command, __ATOMIC_RELEASE);
+ 		return true;
+ 	}
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index 0e42212..6dbfaee 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -61,7 +61,7 @@ static void merge_dch(ysf_engine_t *e, const ysf_rx_frame_t *f)
+ 	if (f->fich.fi == YSF_FI_HEADER || f->fich.fi == YSF_FI_TERMINATOR) {
+ 		copy_call(c->dest, f->dch, 10);
+ 		copy_call(c->src, f->dch + 10, 10);
+-		if (f->header_dch2_valid) {
++		if (f->dch2_valid) {
+ 			copy_call(c->down, f->dch2, 10);
+ 			copy_call(c->up, f->dch2 + 10, 10);
+ 		}
+@@ -130,7 +130,7 @@ static void merge_dch(ysf_engine_t *e, const ysf_rx_frame_t *f)
+ // FN2..7 DCH-1/DCH-2 -> 2*FN-3 / 2*FN-2.
+ static void data_units(ysf_engine_t *e, const ysf_rx_frame_t *f)
+ {
+-	if (!f->dch_len || !e->hooks.rx_data || f->fich.fi != YSF_FI_COMMUNICATION)
++	if ((!f->dch_len && !f->dch2_valid) || !e->hooks.rx_data || f->fich.fi != YSF_FI_COMMUNICATION)
+ 		return;
+ 	switch (f->fich.dt) {
+ 	case YSF_DT_VD_MODE1:
+@@ -260,11 +260,13 @@ static void on_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	view_begin(e);
+ 	e->view.rx_frames++;
+ 	view_end(e);
++	bool accept = wanted(e, &f->fich);
++	// A node can also answer on the outgoing DG-ID of a split channel.
+ 	if (f->fich.dt == YSF_DT_DATA_FR && e->hooks.rx_fr)
+-		e->hooks.rx_fr(f, e->ctx);
++		e->hooks.rx_fr(accept || f->fich.sc == e->cfg.tx_dgid ? f : NULL, e->ctx);
+ 	// A DG-ID the squelch does not take ends the call in hand: it is a
+ 	// different transmission, not a continuation of this one.
+-	if (!wanted(e, &f->fich)) {
++	if (!accept) {
+ 		view_begin(e);
+ 		e->view.rx_rejects++;
+ 		view_end(e);
+@@ -480,7 +482,9 @@ static bool build_next(ysf_engine_t *e)
+ 	e->dib_pos = 0;
+ 	if (seq == 0) {
+ 		e->frame_no = 1;
+-		e->tx_started = true;
++		// Give a cold receiver six extra sync opportunities before FN0.
++		// Reuse the encoded header. The command itself is sent once.
++		e->header_repeats = e->tx_burst ? 6 : 0;
+ 	} else if (seq == terminator) {
+ 		e->tx_ended = true;
+ 	} else {
+@@ -505,8 +509,13 @@ static void tx_fill(void *ctx)
+ 			air_session_tx_finish(&e->session);
+ 			return;
+ 		}
+-		if (e->dib_pos >= YSF_FRAME_DIBITS && !build_next(e))
+-			return;
++		if (e->dib_pos >= YSF_FRAME_DIBITS) {
++			if (e->header_repeats) {
++				e->header_repeats--;
++				e->dib_pos = 0;
++			} else if (!build_next(e))
++				return;
++		}
+ 		space = air_session_tx_space(&e->session);
+ 		if (!space)
+ 			return;
+@@ -594,7 +603,7 @@ static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *stat
+ 	if (air_session_tx_state(&e->session) == AIR_TX_IDLE) {
+ 		e->frame_no = 0;
+ 		e->dib_pos = YSF_FRAME_DIBITS;
+-		e->tx_started = false;
++		e->header_repeats = 0;
+ 		e->tx_stop = false;
+ 		e->tx_ended = false;
+ 		e->stop_frames = 0;
+diff --git a/core/ysf/ysf_engine.h b/core/ysf/ysf_engine.h
+index 4863217..486632a 100644
+--- a/core/ysf/ysf_engine.h
++++ b/core/ysf/ysf_engine.h
+@@ -74,7 +74,7 @@ typedef struct {
+ 	void (*rx_update)(const ysf_call_t *c, void *ctx);
+ 	void (*rx_voice)(const uint8_t vch[9], void *ctx);
+ 	void (*rx_end)(void *ctx);
+-	void (*rx_fr)(const ysf_rx_frame_t *f, void *ctx); // Data FR, or NULL when sync is lost
++	void (*rx_fr)(const ysf_rx_frame_t *f, void *ctx); // Data FR on RX or TX DG-ID, NULL on loss or mismatch
+ 	void (*rx_data)(void *ctx, unsigned index, const uint8_t *data, unsigned len);
+ 	// Transmit, from the provider's task: the next 9-byte AMBE frame, false
+ 	// when none is ready. NULL: every block is `silence`
+@@ -127,7 +127,7 @@ typedef struct {
+ 	} buf;
+ 	uint16_t dib_pos;	// next dibit to queue from dibits[]
+ 	unsigned frame_no;	// next sequence frame to build (0 header, 1..8 CC, 9 terminator)
+-	bool tx_started;	// the header is queued
++	uint8_t header_repeats;	// copies of the buffered Data FR header still to queue
+ 	volatile bool tx_stop;	// the radio core let go: end at the next frame boundary
+ 	bool tx_ended;		// ... and the terminator is queued
+ 	ysf_call_t call;	// the call being tracked
+diff --git a/core/ysf/ysf_frame.c b/core/ysf/ysf_frame.c
+index 79c0766..0960980 100644
+--- a/core/ysf/ysf_frame.c
++++ b/core/ysf/ysf_frame.c
+@@ -584,13 +584,13 @@ bool ysf_frame_decode_dch(const uint8_t frame[YSF_FRAME_BYTES], const ysf_fich *
+ 	const uint8_t *payload = frame + YSF_SYNC_BYTES + YSF_FICH_BYTES;
+ 	unsigned dch_len = 0;
+ 	bool ok = true;
+-	if (f->fi == YSF_FI_HEADER || f->fi == YSF_FI_TERMINATOR) {
++	if (f->fi == YSF_FI_HEADER || f->fi == YSF_FI_TERMINATOR || f->dt == YSF_DT_DATA_FR) {
+ 		uint8_t air[45], air2[45];
+ 		for (unsigned b = 0; b < YSF_BLOCKS; b++) {
+ 			memcpy(air + 9 * b, payload + 18 * b, 9);
+ 			memcpy(air2 + 9 * b, payload + 18 * b + 9, 9);
+ 		}
+-		ok = ysf_dch1_decode(air, dch);
++		ok = dch != NULL ? ysf_dch1_decode(air, dch) : dch2_or_null != NULL;
+ 		if (ok && dch2_or_null != NULL) ok = ysf_dch1_decode(air2, dch2_or_null);
+ 		dch_len = 20;
+ 	} else if (f->dt == YSF_DT_VD_MODE2) {
+@@ -605,17 +605,6 @@ bool ysf_frame_decode_dch(const uint8_t frame[YSF_FRAME_BYTES], const ysf_fich *
+ 			ok = ysf_dch1_decode(payload, dch);
+ 			dch_len = 20;
+ 		}
+-	} else if (f->dt == YSF_DT_DATA_FR) {
+-// Data FR communication frame: two DCH1s, DCH-1 in bytes 0..8 of each
+-// block, DCH-2 in bytes 9..17.
+-		uint8_t air[45], air2[45];
+-		for (unsigned b = 0; b < YSF_BLOCKS; b++) {
+-			memcpy(air + 9 * b, payload + 18 * b, 9);
+-			memcpy(air2 + 9 * b, payload + 18 * b + 9, 9);
+-		}
+-		ok = ysf_dch1_decode(air, dch);
+-		if (ok && dch2_or_null != NULL) ok = ysf_dch1_decode(air2, dch2_or_null);
+-		dch_len = 20;
+ 	} else {
+ 		uint8_t air[45];
+ 		for (unsigned b = 0; b < YSF_BLOCKS; b++) memcpy(air + 9 * b, payload + 18 * b, 9);
+diff --git a/core/ysf/ysf_frame.h b/core/ysf/ysf_frame.h
+index 391ad08..4d59b88 100644
+--- a/core/ysf/ysf_frame.h
++++ b/core/ysf/ysf_frame.h
+@@ -140,6 +140,8 @@ void ysf_frame_build(const ysf_fich *f, const uint8_t *dch, const uint8_t *dch2_
+ 
+ // The FICH identifies the voice layout independently of the DCH checksum.
+ bool ysf_frame_decode_fich(const uint8_t frame[YSF_FRAME_BYTES], ysf_fich *f);
++// For a two-channel layout (header, terminator, Data FR), either output
++// may be NULL to validate just the other channel.
+ bool ysf_frame_decode_dch(const uint8_t frame[YSF_FRAME_BYTES], const ysf_fich *f, uint8_t dch[20],
+ 			  uint8_t *dch2_or_null, unsigned *dch_len_or_null);
+ 
+diff --git a/core/ysf/ysf_rx.c b/core/ysf/ysf_rx.c
+index 110b447..9971e99 100644
+--- a/core/ysf/ysf_rx.c
++++ b/core/ysf/ysf_rx.c
+@@ -28,15 +28,20 @@ static void rx_frame(const air_frame_t *f, void *ctx)
+ 	}
+ 	bool boundary = out.fich.fi == YSF_FI_HEADER || out.fich.fi == YSF_FI_TERMINATOR;
+ 	if (ysf_frame_decode_dch(frame, &out.fich, out.dch, out.dch2, &out.dch_len)) {
+-		out.header_dch2_valid = boundary;
++		out.dch2_valid = boundary || out.fich.dt == YSF_DT_DATA_FR;
+ 	} else {
+ 		r->dch_fail++;
+ 		// CSD1 contains the source and destination and has its own CRC.
+ 		if (!boundary || !ysf_frame_decode_dch(frame, &out.fich, out.dch, NULL, &out.dch_len))
+ 			out.dch_len = 0;
+ 		// The CRC covers data only. Keep call boundaries and independently coded voice.
+-		if (out.fich.fi == YSF_FI_COMMUNICATION && out.fich.dt == YSF_DT_DATA_FR)
+-			return;
++		if (out.fich.fi == YSF_FI_COMMUNICATION && out.fich.dt == YSF_DT_DATA_FR) {
++			// Only FN1 carries its entire message unit in the second half.
++			// Ignore a bad CSD3, never a bad message CRC.
++			if (out.fich.fn != 1 || !ysf_frame_decode_dch(frame, &out.fich, NULL, out.dch2, NULL))
++				return;
++			out.dch2_valid = true;
++		}
+ 	}
+ 	out.t_us = f->t_us;
+ 	out.rssi_dbm = f->rssi_dbm;
+diff --git a/core/ysf/ysf_rx.h b/core/ysf/ysf_rx.h
+index 66393a9..06673b2 100644
+--- a/core/ysf/ysf_rx.h
++++ b/core/ysf/ysf_rx.h
+@@ -31,7 +31,7 @@ typedef struct {
+ 	uint8_t dch[20];	// first DCH's data (CSD1 / DN unit / DT unit)
+ 	uint8_t dch2[20];	// second DCH (CSD2 / Data FR DCH-2), zeros when none
+ 	unsigned dch_len;	// first DCH length in bytes: 20, 10 or 0 (absent or failed CRC)
+-	bool header_dch2_valid;	// header/terminator CSD2 passed its own CRC
++	bool dch2_valid;	// independently checked CSD2 or Data FR DCH-2
+ 	uint8_t voice[YSF_BLOCKS][18];	// voice bytes per 20 ms block (communication frames only;
+ 					// header/terminator frames carry DCHs there instead, voice_len 0)
+ 	uint8_t voice_first; // first voice block (three slots hold the VW sub-header and reserved data)
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index e2089bf..549c157 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -97,17 +97,18 @@ bool ysf_wx_rx_frame(ysf_wx_rx_t *rx, const ysf_rx_frame_t *f, ysf_wx_reply_t *r
+ 	}
+ 	const ysf_fich *h = &f->fich;
+ 	if (h->dt != YSF_DT_DATA_FR || h->bn || h->bt || h->ft < 2 || h->ft > 7 || !h->fn ||
+-	    h->fn > h->ft || f->dch_len != YSF_WX_UNIT) {
++	    h->fn > h->ft || !f->dch2_valid || (h->fn > 1 && f->dch_len != YSF_WX_UNIT)) {
+ 		rx->next = 0;
+ 		return false;
+ 	}
+ 	if (h->fn == 1) {
+ 		rx->count = h->ft;
++		rx->dgid = h->sc;
+ 		rx->next = 2;
+ 		memcpy(rx->data, f->dch2, YSF_WX_UNIT);
+ 		return false;
+ 	}
+-	if (h->fn != rx->next || h->ft != rx->count) {
++	if (h->fn != rx->next || h->ft != rx->count || h->sc != rx->dgid) {
+ 		rx->next = 0;
+ 		return false;
+ 	}
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+index ed9f1af..80717ee 100644
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -23,7 +23,7 @@ typedef struct {
+ 
+ typedef struct {
+ 	uint8_t data[260];  // One Data FR block, including padding.
+-	uint8_t next, count;
++	uint8_t next, count, dgid;
+ } ysf_wx_rx_t;
+ 
+ bool ysf_wx_request(uint8_t command, uint32_t room, uint8_t serial, uint8_t out[YSF_WX_UNIT]);
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+index 4a3e7a4..1edb025 100644
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -144,6 +144,17 @@ tolerating up to 2 symbol errors) plus `ysf_rx`, which decodes the FICH and
+ DCH and hands the voice blocks to the engine. Only communication frames
+ carry voice; a header or terminator holds DCHs where the voice would be.
+ 
++A WIRES-X request sends seven identical Data FR headers for acquisition,
++then FN0, FN1 and one terminator. Only FN1 carries the command. The total
++is 1.2 seconds including the preamble, plus any provider startup time.
++See the [hotspot acquisition observations](https://gc0ezq.com/blog/post-53-how-wiresx-works/).
++The six-second reply window starts at TX completion. A reply must pass
++the receive DG-ID filter or match the transmit DG-ID. Its message frames
++must keep the same DG-ID, arrive in order, and pass the message checksum.
++In FN1 the independent CRC on DCH-2 protects the first 20 message bytes.
++Losing CSD3 in DCH-1 does not lose those bytes. FN2 through FT require
++both CRCs. These behaviors have host coverage. Device tests are pending.
++
+ Transmit: the sequence builder (`ysf_tx_frame_build`) makes one frame at a
+ time — header, then communication frames FN 0..7 repeating while PTT is
+ held, then terminator — and the engine queues its dibits through
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index b831299..6dccc8f 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -441,6 +441,16 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
+ - **DG-ID** (0-127), **Data type** (V/D-1, Data FR, DN, VW) and **Destination** (up to 10 characters) are in the channel's settings. DG-ID 0 receives every DG-ID. The call signs the radio sends (source, downlink, uplink) are set only from a computer for now (`rfoundry_debug.py radio ysf`).
+ - Scan stops on YSF channels and holds on a call you would hear there, at a deviation the radio can receive. Dual watch takes one as A or B.
+ 
++### WIRES-X on YSF
++
++Use **Quick → 9 WX → Find node** on a YSF channel or VFO with your call
++sign configured. A request takes about 1.2 seconds. After transmitting,
++the radio listens for up to six seconds. **No reply** means that no
++valid response arrived in time. The radio does not retry automatically.
++Check the node's WIRES-X support, DG-ID, frequencies and deviation.
++A receive DG-ID of 00 accepts any DG-ID. **Disconnected** with a node
++name means the node replied and has no active room.
++
+ ### Leaving the VFO
+ 
+ Press **OK**, **4**, then **OK** on the VFO row again ("Back to channels"). Or pick a zone or channel. A **VFO/MR** key
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 6aedee9..398ae7b 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -12616,11 +12616,11 @@ static void test_ysf_pcm_handoff(void)
+ 	kv_t3_clear();
+ }
+ 
+-static void wx_reply_on_air(uint8_t code, uint8_t status)
++static void wx_reply_on_air(uint8_t code, uint8_t status, uint8_t sc, unsigned bad_unit)
+ {
+ 	uint8_t reply[140], csd[20], air[YSF_FRAME_BYTES];
+ 	const unsigned end = code == 0x51 ? 127 : 89;
+-	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = code == 0x51 ? 4 : 3, .cs = YSF_CS_CSD };
++	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = code == 0x51 ? 4 : 3, .cs = YSF_CS_CSD, .sc = sc };
+ 
+ 	memset(reply, ' ', sizeof(reply));
+ 	reply[0] = 0;
+@@ -12647,6 +12647,12 @@ static void wx_reply_on_air(uint8_t code, uint8_t status)
+ 				d1 = d2 - 20;
+ 		}
+ 		ysf_frame_build(&f, d1, d2, air);
++		// Number the protected units from 1 (CSD3), 2 (first payload), 3 (FN2 DCH-1).
++		if (bad_unit && f.fi == YSF_FI_COMMUNICATION && f.fn == (bad_unit + 1) / 2) {
++			unsigned offset = YSF_SYNC_BYTES + YSF_FICH_BYTES + (bad_unit % 2 ? 0 : 9);
++			for (unsigned j = 0; j < YSF_BLOCKS; j++)
++				memset(air + offset + j * 18, 0, 9);
++		}
+ 		for (unsigned pos = 0; pos < sizeof(air);) {
+ 			unsigned len = sizeof(air) - pos;
+ 			if (len > AIR_CHUNK / 4)
+@@ -12672,28 +12678,43 @@ static void test_ysf_wiresx(void)
+ 	sm.set.tx_inhibit = false;
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	CHECK(sm.view.state == RS_TX && sm.view.tx_auto && hw.keyed && !aud.started);
+-	run(1000);
++	run(1500);
+ 	CHECK(!hw.keyed && aud.started && sm.view.ysf.wx_state == RADIO_WX_WAITING);
+-	wx_reply_on_air(0x51, '2');
++	wx_reply_on_air(0x51, '2', 42, 0);  // RX DG-ID 00 hears any node.
+ 	radio_ysf_wx_view_t wx;
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.node_id == 1234 &&
+ 	      !strcmp(wx.node, "YSFNODE"));
+ 
+ 	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 32453, hz));
+-	run(1000);
+-	wx_reply_on_air(0x41, '3');
++	run(1500);
++	wx_reply_on_air(0x41, '3', 0, 2);  // Losing the payload invalidates the reply.
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x41, '3', 0, 3);  // Both halves are required from FN2 onward.
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x41, '3', 0, 1);  // Losing only CSD3 leaves the payload intact.
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED && wx.room == 32453 &&
+ 	      !strcmp(wx.name, "KC-WIDE"));
+ 
+ 	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
+-	run(1000);
+-	wx_reply_on_air(0x41, '2');
++	run(1500);
++	wx_reply_on_air(0x41, '2', 0, 0);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.room == 0);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+-	run(6200);
++	// A slow reply is still within six seconds of returning to RX.
++	run(6100);
++	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x51, '3', 0, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED);
++	CHECK(ui_svc_air_code(7));
++	run(100);
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	wx_reply_on_air(0x51, '3', 42, 0);  // A specific receive DG-ID still filters.
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	run(6100);
+ 	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_TIMEOUT);
+ 
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz + 100));
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 475dca4..020f4c3 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -652,17 +652,37 @@ static void testWiresX(void)
+ 	CHECK(ysf_engine_tx_prepare_data(&r[0].e, command), "prepare Data FR without a vocoder");
+ 	prov[0].keyed = true;
+ 	CHECK(ysf_engine_tx_go(&r[0].e), "start Data FR");
++	uint8_t burst[10 * YSF_FRAME_BYTES] = {0};
++	// Simulate a cold modem missing 600 ms of symbols after the preamble.
+ 	for (unsigned i = 0; i < 60 && prov[0].on; i++) {
++		const air_tx_chunk_t *q = &prov[0].q[0];
++		if (prov[0].qn && prov[0].sent_syms + q->nsyms <= sizeof(burst) * 4)
++			memcpy(burst + prov[0].sent_syms / 4, q->syms, q->nsyms / 4);
++		prov[1].open = i >= 20;
+ 		step(0);
+ 		step(1);
+ 	}
+ 	CHECK(ysf_engine_tx_state(&r[0].e) == AIR_TX_DONE &&
+-	      prov[0].sent_syms == 4 * YSF_FRAME_DIBITS && !prov[0].underruns,
+-	      "Data FR finishes after header, two communications, and terminator");
++	      prov[0].sent_syms == 10 * YSF_FRAME_DIBITS && !prov[0].underruns,
++	      "Data FR has seven headers, two communication frames and a terminator");
++	for (unsigned i = 0; i < 10; i++) {
++		const uint8_t *frame = burst + i * YSF_FRAME_BYTES;
++		ysf_fich h;
++		uint8_t first[20], second[20];
++		unsigned fi = i < 7 ? YSF_FI_HEADER : i < 9 ? YSF_FI_COMMUNICATION : YSF_FI_TERMINATOR;
++		CHECK(ysf_frame_decode(frame, &h, first, second, NULL) && h.fi == fi &&
++		      h.dt == YSF_DT_DATA_FR && h.sc == 7 && h.ft == 1 && h.fn == (i < 7 ? 0 : i - 7),
++		      "WIRES-X valid FICH and CRCs at frame %u", i);
++		if (i < 7)
++			CHECK(!memcmp(frame, burst, YSF_FRAME_BYTES), "identical acquisition header %u", i);
++		if (i == 8)
++			CHECK(!memcmp(second, command, sizeof(command)), "DX is in FN1 DCH-2");
++	}
+ 	CHECK(r[1].starts == 1 && r[1].ends == 1 && r[1].call.fich.dt == YSF_DT_DATA_FR &&
+ 	      r[1].call.fich.ft == 1 && r[1].call.fich.fn == 2 && !r[1].nvoice &&
++	      !strcmp(r[1].call.src, "XE1ARS") && !strcmp(r[1].call.dest, "**********") &&
+ 	      r[1].ndata == 1 && memcmp(r[1].data[0], command, sizeof(command)) == 0,
+-	      "WIRES-X payload and FICH survive the RF engine");
++	      "one WIRES-X command reaches a late receiver with its source and FICH");
+ 	ysf_engine_tx_clear(&r[0].e);
+ 	CHECK(!ysf_engine_tx_prepare(&r[0].e), "voice still requires its codec after the Data FR burst");
+ 	ysf_engine_end(&r[0].e);
+@@ -680,7 +700,7 @@ static void testWiresX(void)
+ 	for (unsigned i = 0; i < 90; i++)
+ 		payload[90] += payload[i];
+ 	ysf_rx_frame_t f = { .fich = { .fi = YSF_FI_COMMUNICATION, .dt = YSF_DT_DATA_FR, .ft = 3, .fn = 1 },
+-			     .dch_len = 20 };
++			     .dch_len = 20, .dch2_valid = true };
+ 	memcpy(f.dch2, payload, 20);
+ 	CHECK(!ysf_wx_rx_frame(&rx, &f, &reply), "WIRES-X waits for the rest of the reply");
+ 	f.fich.fn = 3;
+@@ -696,6 +716,12 @@ static void testWiresX(void)
+ 	}
+ 	CHECK(reply.command == YSF_WX_LINK && reply.status == YSF_WX_LINKED && reply.room == 14 &&
+ 	      !strcmp(reply.node, "NODE-1") && !strcmp(reply.name, "GB-HUBNET"), "WIRES-X parses the reply");
++	f.fich.fn = 1;
++	ysf_wx_rx_frame(&rx, &f, &reply);
++	f.fich.fn = 2;
++	f.fich.sc = 42;
++	CHECK(!ysf_wx_rx_frame(&rx, &f, &reply) && !rx.next, "different DG-IDs cannot share a reply");
++	f.fich.sc = 0;
+ 	payload[90] ^= 1;
+ 	for (unsigned i = 1; i <= 3; i++) {
+ 		f.fich.fn = (uint8_t)i;
