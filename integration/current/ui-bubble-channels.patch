@@ -1,0 +1,355 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index 9e61e9b..65b04a9 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -5,8 +5,8 @@
+ // Rounded bubbles on a dark background with selectable palettes. It is an optional choice under
+ // Settings > Display > Visual style, like Classic. Included at the end of ui_screens.c so it can use that file's
+ // helpers (callers, frequencies, the dual watch panes). It draws Home (single and dual watch), ordinary list screens
+-// and Quick settings. Any state it does not draw (TX, trunk following, a
+-// hotspot, a text page ...) falls back to the stock screen.
++// and Quick settings. Saved channels with extra status rows use cu_channel_details.
++// Dedicated call, TX, hotspot and text screens keep their own layouts.
+ //
+ // Geometry is relative to gfx_width() x gfx_height() (240 x 320, or the inset class), fonts come from ui_layout,
+ // so a build with other fonts still lays out. Nothing here touches the radio core: it only reads radio_view_t and
+@@ -406,6 +406,7 @@ static void cu_bottom(const ui_state_t *s, const char *hint, bool always)
+ 	cu_text(font, width / 2, y + CU_BAR_H / 2, hint, CU_TAN, CU_CENTER, width - 24);
+ }
+ 
++#if CONFIG_DUAL_WATCH
+ // The first of the fonts in which s fits max_w, else the last
+ static const font_t *cu_font_for(const font_t *const *fonts, int n, const char *s, int max_w)
+ {
+@@ -415,13 +416,17 @@ static const font_t *cu_font_for(const font_t *const *fonts, int n, const char *
+ 	return fonts[n - 1];
+ }
+ 
++#endif
++
+ // Eight segments (a signal or transmit level): `lit` of them in `on`, the rest in `off`
++// The fixed-width font needs more room for the frequency in dual watch.
++#define CU_METER_STEP (CONFIG_UI_BUBBLE_FONT ? 14 : 9)
++#define CU_METER_W (8 * CU_METER_STEP - 4)
+ static void cu_meter(int x, int y, int lit, color_t on, color_t off)
+ {
+ 	for (int i = 0; i < 8; i++)
+-		cu_bubble(x + i * 14, y, 10, 10, 2, i < lit ? on : off);
++		cu_bubble(x + i * CU_METER_STEP, y, CU_METER_STEP - 4, 10, 2, i < lit ? on : off);
+ }
+-#define CU_METER_W	(8 * 14 - 4)
+ 
+ // 0..8 segments from the received level; a reception with no level shown still lights one
+ static int cu_rssi_segments(int16_t dbm, bool receiving)
+@@ -434,7 +439,6 @@ static int cu_rssi_segments(int16_t dbm, bool receiving)
+ 
+ // ---- status strip and bottom bar --------------------------------------------------------------------------
+ 
+-#if CONFIG_UI_BUBBLE_FONT
+ static void cu_pin(int x, int cy, color_t c)
+ {
+ 	cu_bubble(x, cy - 10, 14, 14, 7, c);
+@@ -533,7 +537,7 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 	// The mode comes first and always shows (shrunk to what is left); the GPS pin and the tags take what remains
+ 	if (x + 8 < room_end)
+ 		x += cu_text(f, x, cy, mw, CU_TAN, CU_LEFT, room_end - x) + 8;
+-	if (s->gps_status != UI_GPS_OFF && x + 16 <= room_end) {
++	if (!s->locked && s->gps_status != UI_GPS_OFF && x + 16 <= room_end) {
+ 		cu_pin(x, cy, s->gps_status == UI_GPS_FIX ? CU_TAN : CU_LINE);
+ 		x += 18;
+ 	}
+@@ -541,7 +545,7 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 	char tag[8];
+ 	sbuf_t tb;
+ 	if (s->locked) {
+-		const char *t = "LOCK";
++		const char *t = x + cu_tw(tn, "LOCK") <= room_end ? "LOCK" : "L";
+ 		if (x + cu_tw(tn, t) <= room_end)
+ 			x += cu_text(tn, x, cy, t, CU_AMBER, CU_LEFT, 999) + 6;
+ 	}
+@@ -553,19 +557,14 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 			x += cu_text(tn, x, cy, tag, CU_AMBER, CU_LEFT, 999) + 6;
+ 	}
+ #if CONFIG_DMR
+-	if ((v->dmr.hear_all || v->dmr.hear_all_latch || s->hear_all) && !v->hotspot) {
++	if ((v->dmr.hear_all_latch || (!s->scanning && (v->dmr.hear_all || s->hear_all))) && !v->hotspot) {
+ 		const char *t = TR(HOME_CHIP_DMON, "DMon");
+ 		if (x + cu_tw(tn, t) <= room_end)
+ 			cu_text(tn, x, cy, t, CU_AMBER, CU_LEFT, 999);
+ 	}
+ #endif
+ }
+-#else
+-static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t st, const char *mode)
+-{
+-	ui_draw_top(v, s, NULL, NULL);
+-}
+-#endif
++
+ 
+ // ---- Home -----------------------------------------------------------------------------------------------------
+ 
+@@ -637,7 +636,7 @@ static void cu_dual_pane(const ui_state_t *s, int i, int y, int ph)
+ 
+ static __attribute__((noinline)) bool cu_home_dual(const radio_view_t *v, const ui_state_t *s)
+ {
+-	if (s->home_compact_dual || s->large_text || s->entry || s->locked || s->scanning ||
++	if (s->home_compact_dual || s->large_text || s->entry || s->scanning ||
+ 	    v->state >= RS_TX || v->temporary || board_hwopt_pending())
+ 		return false;
+ 	cu_pal();
+@@ -765,8 +764,85 @@ static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows
+ #endif
+ }
+ 
+-// Conditions the Classic style also hands back to the stock screens: they carry warnings or detail this layout has no
+-// room for (a denied TX with its reason, trunk following, a hotspot, an emergency, a withheld encrypted call ...)
++// Use the same channel fields as standard Home for scanning, temporary changes,
++// trunk following and large text. Save the shared layout in the existing page
++// buffer so the next screen uses its own colors and the UI stack stays small.
++static __attribute__((noinline)) void cu_channel_details(const radio_view_t *v, const ui_state_t *s)
++{
++	ui_layout_t *L = &ui_layout;
++	cu_buf.page.details.layout = *L;
++	cu_buf.page.details.colors = ui_col;
++	gfx_clear(CU_BG);
++	cu_strip(v, s, v->state, NULL);
++
++	// The standard rows can use the full width, including the last chip on inset panels.
++	int bottom = gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP;
++	L->strip_h = CU_BODY_Y + 8;
++	L->hint_y = bottom - 8;
++	L->zone_y = L->strip_h;
++	L->channel_y = L->zone_y + L->small->h + 10;
++	L->talk_y = L->channel_y + L->large->h + 10;
++	L->chips_y = L->talk_y + L->medium->h + 10;
++	L->activity_y = L->chips_y + L->small->h + 20;
++	L->activity_h = L->hint_y - L->activity_y;
++
++	bool light = ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY;
++	ui_col.bg = CU_BOX;
++	ui_col.fg = ui_col.chnum = CU_TAN;
++	ui_col.dim = light || ui_style == UI_STYLE_BUBBLE_GREEN ? CU_TAN : CU_DIM;
++	ui_col.rx = CU_RXC;
++	ui_col.warn = light || ui_style == UI_STYLE_BUBBLE_GREEN ? RGB565(72, 34, 0) : CU_AMBER;
++	if (s->home_text_color && s->home_text_color < UI_ACCENT_COUNT) {
++		color_t c = acc[s->home_text_color];
++		// Darken the accent on light cards. Green needs a darker shade still.
++		if (light || ui_style == UI_STYLE_BUBBLE_GREEN)
++			c = (c >> 1) & RGB565(120, 124, 120);
++		if (ui_style == UI_STYLE_BUBBLE_GREEN)
++			c = (c >> 1) & RGB565(120, 124, 120);
++		ui_col.chnum = ui_col.fg = c;
++	}
++
++	int split = s->large_text ? (L->strip_h + L->hint_y) / 2 : L->activity_y - 10;
++	cu_bubble(0, CU_BODY_Y, gfx_width(), split - CU_GAP / 2 - CU_BODY_Y, 10, CU_BOX);
++	cu_bubble(0, split + CU_GAP / 2, gfx_width(), bottom - split - CU_GAP / 2, 10, CU_BOX);
++	cu_detail_rows = true;
++	if (s->large_text) {
++		draw_home_large(v, s);
++	} else {
++		draw_place(v, s);
++		draw_talk(v, s->label_first);
++		draw_chips(v, s);
++		draw_activity(v, s);
++	}
++	cu_detail_rows = false;
++	*L = cu_buf.page.details.layout;
++	ui_col = cu_buf.page.details.colors;
++	cu_bottom(s, home_hint(v, s), false);
++	ui_draw_banner(s);
++}
++
++// Fit the zone between the channel number and mode. During a scan, the
++// detailed card honors the separate setting for hiding channel numbers.
++static void cu_channel_header(const radio_view_t *v, const ui_state_t *s, int y, int width)
++{
++	const font_t *f = ui_layout.tiny;
++	int center = gfx_width() / 2;
++	int side = cu_text(f, center + width / 2, y, mode_word(v), CU_TAN, CU_RIGHT, width / 3);
++	if (!v->vfo) {
++		sbuf_t b;
++		char num[8];
++		sb_init(&b, num, sizeof num);
++		sb_chr(&b, '#');
++		sb_u32(&b, v->channel_number, 1);
++		int used = cu_text(f, center - width / 2, y, num, CU_TAN, CU_LEFT, width / 3);
++		if (used > side)
++			side = used;
++	}
++	cu_text(f, center, y, v->vfo ? "VFO" : s->home_no_zone ? "" : v->zone_name,
++		CU_TAN, CU_CENTER, width - 2 * (side + 6));
++}
++
++// States needing the detailed channel rows or a dedicated screen.
+ static bool cu_single_ok(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	if (v->hotspot || v->am_unavailable || v->bcast || v->state >= RS_TX || s->dmr_off ||
+@@ -883,11 +959,7 @@ static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_st
+ 	int my = CU_BODY_Y, mh = heard_y - CU_GAP - my, mw = w - 2 * CU_STRIP_X_PAD;
+ 	int mx = CU_STRIP_X_PAD, cx = w / 2, inner = mw - 24;
+ 	cu_bubble(mx, my, mw, mh, 10, CU_BOX);
+-	{	// The zone, and the channel's mode at the right of the same line
+-		int mwid = cu_text(L->tiny, mx + mw - 12, my + 10, mode_word(v), CU_TAN, CU_RIGHT, inner / 3);
+-		cu_text(L->tiny, cx, my + 10, v->vfo ? "VFO" : s->home_no_zone ? "" : v->zone_name, CU_TAN, CU_CENTER,
+-			inner - 2 * (mwid + 8));
+-	}
++	cu_channel_header(v, s, my + 10, inner);
+ 
+ 	// The name is the memory channel or the VFO frequency. Entry uses the stock screen.
+ 	if (v->vfo) {
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 1187cb4..a23b930 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -46,6 +46,7 @@ typedef struct {
+ 	char fit[64];
+ 	union {
+ 		cu_home_buf_t home;
++		struct { ui_layout_t layout; ui_colors_t colors; } details;
+ 		cu_dual_buf_t dual;
+ 		cu_heard_buf_t heard;
+ 		cu_list_buf_t list;
+@@ -115,6 +116,8 @@ static bool rose_palette(void)
+ #if CONFIG_UI_BUBBLES
+ static bool custom_ui_enabled(void);
+ static bool cu_home(const radio_view_t *v, const ui_state_t *s);
++static void cu_channel_details(const radio_view_t *v, const ui_state_t *s);
++static bool cu_detail_rows;
+ static bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l);
+ static bool cu_quick(const radio_view_t *v, const ui_state_t *s);
+ #if CONFIG_DUAL_WATCH
+@@ -124,6 +127,10 @@ static bool cu_home_dual(const radio_view_t *v, const ui_state_t *s);
+ 
+ static bool centered_home(void)
+ {
++#if CONFIG_UI_BUBBLES
++	if (cu_detail_rows)
++		return true;
++#endif
+ 	return ui_style == UI_STYLE_CENTERED && ui_style_available();
+ }
+ 
+@@ -4286,6 +4293,9 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ #endif
+ #if CONFIG_YSF
+ 	if (portrait_calls() && v->ch.mode == RADIO_MODE_YSF && !v->hotspot && !v->tx_auto && !v->aprs_tx &&
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	    (v->vfo || v->state != RS_IDLE || !custom_ui_enabled()) &&
++#endif
+ 	    !s->entry && !s->large_text && v->state != RS_TX_DENIED) {
+ 		draw_ysf_portrait(v, s);
+ 		return;
+@@ -4305,6 +4315,14 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ 			ui_draw_hint(s->toast, true);
+ 		return;
+ 	}
++#endif
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	// Keep the dedicated call, transmit and warning screens above. Saved channels
++	// that need the regular Home rows can still use the selected Bubble style.
++	if (!v->vfo && v->state < RS_TX && !v->hotspot && !s->entry && custom_ui_enabled()) {
++		cu_channel_details(v, s);
++		return;
++	}
+ #endif
+ 	gfx_clear(ui_col.bg);
+ 	ui_draw_top(v, s, NULL, NULL);
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 754799b..5edb662 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -17,6 +17,11 @@ the code is laid out, who owns the data behind each screen, and how the UI is te
+ 
+ ## 1. Layout
+ 
++With Bubble styles, saved channels that need additional Home fields use the standard place,
++talk, chip and activity rows inside rounded cards. Large text uses its existing two rows.
++The renderer restores the shared layout and colors before drawing the footer and banners.
++The host Bubble flows exercise the VFO round trip and check card colors on both portrait sizes.
++
+ | File | What |
+ |---|---|
+ | `gfx.c`, `fonts.c`, `fmt.c` | drawing in a viewport inside the display's safe-area insets, fonts, number / text formatting |
+diff --git a/docs/user/06-home-screen.md b/docs/user/06-home-screen.md
+index 7058b50..9faacad 100644
+--- a/docs/user/06-home-screen.md
++++ b/docs/user/06-home-screen.md
+@@ -8,6 +8,12 @@ is OK.
+ <img src="../ux/screens/160x120i5/home_dmr.png" width="200" alt="Home on a DMR channel">
+ <img src="../ux/screens/160x120i5/home_fm.png" width="200" alt="Home on an FM channel">
+ 
++Select a Bubble style under **Settings > Display > Visual style** to use it in the VFO and on
++saved channels. The channel number appears next to the zone on the main card.
++During a zone scan or after a temporary change, the channel card shows the
++standard channel fields, including the scan status or unsaved setting. Trunked channels keep
++their system information. Dedicated call and transmit screens retain their own layouts.
++
+ ## Regions, top to bottom
+ 
+ | Region | Shows |
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 37f7ce8..522e5e0 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3090,6 +3090,59 @@ static void bubble_checks(void)
+ 					seen[index] = fill;
+ 				}
+ 			}
++			// The regular Home sample is a saved DMR channel. Check the VFO round trip and
++			// each channel state that used to drop the selected style independently.
++			static const struct { const char *name, *keys; } memories[] = {
++				{ "vfo", "vfokey expect:vfo=1" },
++				{ "return", "vfokey vfokey expect:vfo=0 expect:mode=dmr expect:shows=#3" },
++				{ "fm", "vfokey vfokey down expect:vfo=0 expect:mode=fm expect:shows=#2" },
++				{ "scan", "scankey expect:scanning=1 expect:shows=SCAN" },
++				{ "dual-lock", "quick 7 wait:1400 long:quick expect:dual=1 expect:locked=1 expect:shows=453.625" },
++				{ "restore", "scankey wait:1000 back vfokey expect:vfo=1" },
++#if CONFIG_NXDN
++				{ "nxdn", "dlmode:nxdn expect:mode=nxdn" },
++#endif
++#if CONFIG_YSF
++				{ "ysf", "dlmode:ysf expect:mode=ysf" },
++#endif
++				{ "locked", "long:quick expect:locked=1" },
++				{ "edited", "quick 3 7 ok back expect:temporary=1 expect:cc=7" },
++				{ "tint", "down expect:mode=fm" },
++				{ "large", "down expect:mode=fm" },
++				{ "worst", "worst" },
++#if CONFIG_P25_TRUNK
++				{ "control", "dlmode:p25 p25t:2,201,851006250,0,0B4 expect:shows=CC_851.00625" },
++				{ "voice", "dlmode:p25 p25t:3,201,851006250,852018750,0B4 expect:shows=VC_852.01875 expect:shows=NAC_0B4" },
++#endif
++#if CONFIG_DMR_TRUNK
++				{ "tier3", "t3 dlpos:3 t3state:hunt expect:shows=Searching" },
++#endif
++			};
++			for (unsigned i = 0; i < sizeof memories / sizeof memories[0]; i++) {
++				const char *name = memories[i].name;
++				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++				ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++				if (!strcmp(name, "tint"))
++					ui_apply_setting(UI_SET_HOME_TEXT_COLOR, UI_ACCENT_BLUE);
++				if (!strcmp(name, "large"))
++					ui_apply_setting(UI_SET_LARGE_TEXT, 1);
++				sim_set_shot_dir(shots, prefix);
++				snprintf(cmd, sizeof cmd, "%s wait:2000 expect:screen=home%s%s",
++					memories[i].keys, shots ? " shot:" : "", shots ? name : "");
++				ui_layout_t layout;
++				ui_colors_t colors;
++				memcpy(&layout, &ui_layout, sizeof layout);
++				memcpy(&colors, &ui_col, sizeof colors);
++				err[0] = 0;
++				if (!sim_run(cmd, err, sizeof err) || memcmp(&layout, &ui_layout, sizeof layout) ||
++				    memcmp(&colors, &ui_col, sizeof colors) || gfx_get_pixel(16, 44) != seen[index] ||
++				    gfx_get_pixel(0, 38) == seen[index] || sim_layout_issues(issues, 1)) {
++					printf("FAIL Bubble %s [%s] style %u: %s %s\n", name, sizes[g], style, err,
++						sim_layout_issues(issues, 1) ? issues[0] : "check card colors");
++					fails++;
++				}
++			}
+ 		}
+ 		if (seen[0] == seen[1] || seen[0] == seen[sizeof styles / sizeof styles[0] - 1]) {
+ 			printf("FAIL Bubble palettes resolved to the same fill on %s\n", sizes[g]);
