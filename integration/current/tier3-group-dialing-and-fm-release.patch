@@ -1,0 +1,358 @@
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+index 1d0a7ae..ce14f06 100644
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -1915,6 +1915,15 @@ static void on_tscc(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t cc, const t
+ 			if (c.chan == T3_LPCN_NULL) {
+ 				c.chan = (uint16_t)(p->u.bcast.parms2 & 0xFFFu);
+ 			}
++			// Some controllers announce the pair from the base station's perspective.
++			// Only reverse a proven mirror of this LCN. Do not infer direction
++			// from the sign of a split or compare with a previously learned pair.
++			t3_chan_t known;
++			if (t3_plan_lookup(&ms->cfg->plan, NULL, c.chan, &known) && known.tx_hz &&
++			    c.tx_hz == known.rx_hz && c.rx_hz == known.tx_hz) {
++				c.rx_hz = known.rx_hz;
++				c.tx_hz = known.tx_hz;
++			}
+ 			if (t3_learn_add(&ms->learned, &c)) {
+ 				ms->st.learned++;
+ 			}
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index feaf489..d28c1d4 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -2682,6 +2682,10 @@ static void copy_call(radio_sm_t *sm, const dmr_caller_t *c, radio_dmr_call_t *o
+ {
+ 	out->src = c->src;
+ 	out->dst = c->dst;
++#if CONFIG_DMR_TRUNK
++	if (sm->t3_on && c->group)
++		out->dst = radio_t3_group_display(&t3s, c->dst);
++#endif
+ 	out->group = c->group;
+ 	out->to_us = c->to_us;
+ 	out->encrypted = c->encrypted;
+@@ -2691,7 +2695,7 @@ static void copy_call(radio_sm_t *sm, const dmr_caller_t *c, radio_dmr_call_t *o
+ 	copy_name_sized(out->src_name, sizeof out->src_name, src);
+ 	if (out == &sm->view.dmr.call)
+ 		copy_name_sized(sm->dmr_rx_text, sizeof sm->dmr_rx_text, src);
+-	find_name(sm, c->dst, c->group, out->dst_name);
++	find_name(sm, out->dst, c->group, out->dst_name);
+ 	out->gps_valid = false;
+ 	out->gps_range = false;
+ #if !CONFIG_DMR_GPS
+@@ -3986,11 +3990,11 @@ static uint32_t t3_talk_id(const radio_sm_t *sm, bool *group)
+ #endif
+ 	if (sm->focus_id != 0) {
+ 		*group = !sm->focus_private;
+-		return sm->focus_id;
++		return *group ? radio_t3_group_air(&t3s, sm->focus_id) : sm->focus_id;
+ 	}
+ 	if (sm->manual) {
+ 		*group = !sm->manual_private;
+-		return sm->manual_id;
++		return *group ? radio_t3_group_air(&t3s, sm->manual_id) : sm->manual_id;
+ 	}
+ 	return t3_base_talk_id(group);
+ }
+@@ -4015,7 +4019,7 @@ static void t3_publish(radio_sm_t *sm)
+ 	v->aloha_nrand = m->aloha.nrand_wait;
+ 	v->aloha_backoff = m->aloha.backoff;
+ 	v->aloha_reg = m->aloha.reg;
+-	v->call_dst = m->call.dst;
++	v->call_dst = m->call.group ? radio_t3_group_display(&t3s, m->call.dst) : m->call.dst;
+ 	v->call_src = m->call.src;
+ 	v->call_group = m->call.group;
+ 	v->call_ours = m->call.ours;
+@@ -10055,7 +10059,7 @@ static void auto_t3_poll(radio_sm_t *sm, uint32_t now)
+ 	}
+ 	v->voice_hz = t3m.state == T3_FOLLOW ? t3m.tuned.rx_hz : 0;
+ 	if (v->voice_hz) {
+-		v->tg = t3m.call.dst;
++		v->tg = t3m.call.group ? radio_t3_group_display(&t3s, t3m.call.dst) : t3m.call.dst;
+ 		v->source_id = t3m.call.src;
+ 		v->ts = t3m.call.slot;
+ 	}
+@@ -12512,7 +12516,7 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	} else if (holds) {
+ 		activity(sm, now_ms);
+ 		sm->close_count = 0;
+-	} else if (++sm->close_count >= close_polls() || (sq != 0 && close_polls() == RADIO_SQL_CLOSE_POLLS &&
++	} else if (!sm->view.tone_ok || ++sm->close_count >= close_polls() || (sq != 0 && close_polls() == RADIO_SQL_CLOSE_POLLS &&
+ 			   st.noise >= close_below + RADIO_SQL_FAST_CLOSE_DB)) {
+ 		bool was_rx = sm->view.state == RS_RX;
+ 		if (sm->view.state == RS_TX_DENIED) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 3307310..6de2a17 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -83,7 +83,7 @@
+ // counts as heard after RADIO_TONE_ON_POLLS matching polls in a row and as gone after RADIO_TONE_OFF_POLLS missing
+ // polls in a row (the chip's own detector already takes some 100-250 ms to report a match)
+ #define RADIO_TONE_ON_POLLS	2
+-#define RADIO_TONE_OFF_POLLS	8
++#define RADIO_TONE_OFF_POLLS	4	// reject up to three bad samples, mute during the turn-off burst
+ 
+ // RSSI moves smaller than this don't bump the view serial (the snapshot still carries the latest value)
+ #define RADIO_RSSI_DEADBAND_DB	2
+diff --git a/core/radio/radio_trunk.h b/core/radio/radio_trunk.h
+index 2cc4d43..23491a7 100644
+--- a/core/radio/radio_trunk.h
++++ b/core/radio/radio_trunk.h
+@@ -67,9 +67,14 @@ typedef struct {
+ #endif
+ 	uint8_t poll_blocks;	// polling an MS from the menus: the prearranged size, 1-4 blocks (0: 4)
+ 	bool ip_gw;		// off-net IP goes through the system's IP gateway (IPI, dmr-trunking.md 7.7)
++	bool dial_groups;	// codeplug groups are numeric dial strings (TS 102 361-2 Annex C)
+ 	bool allcall;		// the system's record follows all-calls (a channel's RX list may add it, radio_t3_talk)
+ } radio_t3_setup_t;
+ 
++// Convert only at the user boundary. The engine, received grants and DGNA stay in air addresses.
++uint32_t radio_t3_group_air(const radio_t3_setup_t *s, uint32_t id);
++uint32_t radio_t3_group_display(const radio_t3_setup_t *s, uint32_t id);
++
+ enum { RADIO_T3_DIV_CLEAR, RADIO_T3_DIV_SET, RADIO_T3_DIV_CLEAR_IN };
+ 
+ // A trunked channel's own tag flag (dmr-trunking-codeplug.md 4; the common ones are CODEPLUG_TAG_*)
+diff --git a/core/radio/radio_trunk_cp.c b/core/radio/radio_trunk_cp.c
+index d8e34fe..0e021ec 100644
+--- a/core/radio/radio_trunk_cp.c
++++ b/core/radio/radio_trunk_cp.c
+@@ -17,6 +17,7 @@ _Static_assert(RADIO_T3_SYSTEMS == CODEPLUG_SYSTEMS_RUN, "an imported system lan
+ // it only heard
+ #define CP_OPTS		(T3_OPT_ALLCALL | T3_OPT_EMERGENCY_ANY | T3_OPT_MONITOR | T3_OPT_LEARN_SYSCODE | T3_OPT_PRIVATE | \
+ 			 T3_OPT_REG_TG | T3_OPT_ALS | T3_OPT_KILL | T3_OPT_NO_ROAM | T3_OPT_STUN)
++#define OPT_DIAL_GROUPS 0x2000u
+ #define OPT_IP_GW	0x1000u		// off-net IP through the system's IP gateway (the radio core's, not the engine's)
+ 
+ // The type's block (1): the fields up to the site count, then the sites
+@@ -85,6 +86,7 @@ bool radio_t3_load(uint8_t n, radio_t3_setup_t *s)
+ 	uint16_t opts = rd16(&v[5]);
+ 	// The transmit side is the header's flag: a record without it (a zeroed one too) never registers or transmits
+ 	c->opts = (uint16_t)((opts & CP_OPTS) | ((h.flags & CODEPLUG_SYS_TX) != 0 ? 0u : T3_OPT_LISTEN_ONLY));
++	s->dial_groups = (opts & OPT_DIAL_GROUPS) != 0;
+ 	s->ip_gw = (opts & OPT_IP_GW) != 0;
+ 	s->allcall = (opts & T3_OPT_ALLCALL) != 0;
+ 	c->own_id = h.own_id <= CODEPLUG_DMR_ID_MAX ? h.own_id : 0;
+@@ -191,6 +193,36 @@ bool radio_t3_usable(uint8_t n)
+ 	return (c & bit) != 0u;
+ }
+ 
++// ETSI TS 102 361-2 C.2.1.2.6.1. Only the last four digits have radix 11.
++// Longer IDs and reserved service addresses are already raw.
++uint32_t radio_t3_group_air(const radio_t3_setup_t *s, uint32_t id)
++{
++	if (!s->dial_groups || id > 9999999u)
++		return id;
++	uint32_t value = 0, scale = 1;
++	for (unsigned i = 0; i < 4; ++i) {
++		value += (id % 10u) * scale;
++		id /= 10u;
++		scale *= 11u;
++	}
++	return id * scale + value;
++}
++
++uint32_t radio_t3_group_display(const radio_t3_setup_t *s, uint32_t id)
++{
++	if (!s->dial_groups || id >= 14641000u)
++		return id;
++	uint32_t n = id, value = 0, scale = 1;
++	for (unsigned i = 0; i < 4; ++i) {
++		if (n % 11u == 10u)
++			return id; // '*' cannot be represented by a numeric contact
++		value += (n % 11u) * scale;
++		n /= 11u;
++		scale *= 10u;
++	}
++	return n * scale + value;
++}
++
+ static t3_tg_t *tg_add(t3_cfg_t *c, uint32_t id, uint8_t flags)
+ {
+ 	for (uint8_t i = 0; i < c->ntg; i++) {
+@@ -224,7 +256,7 @@ void radio_t3_talk(const channel_t *ch, radio_t3_setup_t *s)
+ 				continue;
+ 			}
+ 			if (ct.type == CONTACT_GROUP) {
+-				(void)tg_add(c, ct.id, T3_TG_LISTEN);
++				(void)tg_add(c, radio_t3_group_air(s, ct.id), T3_TG_LISTEN);
+ 			} else if (ct.type == CONTACT_ALL_CALL) {
+ 				c->opts |= T3_OPT_ALLCALL;
+ 			}
+@@ -232,6 +264,7 @@ void radio_t3_talk(const channel_t *ch, radio_t3_setup_t *s)
+ 	}
+ 	if (ch->contact != 0 && codeplug_contact(ch->contact, &ct)) {
+ 		if (ct.type == CONTACT_GROUP) {
++			ct.id = radio_t3_group_air(s, ct.id);
+ 			if (tg_add(c, ct.id, T3_TG_TALK | T3_TG_LISTEN) == NULL) {
+ 				// A full table: the talkgroup PTT calls takes the RX list's last place
+ 				c->tg[T3_TG_MAX - 1u] = (t3_tg_t){ .id = ct.id, .flags = T3_TG_TALK | T3_TG_LISTEN };
+diff --git a/docs/spec/dmr-trunking-codeplug.md b/docs/spec/dmr-trunking-codeplug.md
+index d080975..0893258 100644
+--- a/docs/spec/dmr-trunking-codeplug.md
++++ b/docs/spec/dmr-trunking-codeplug.md
+@@ -32,7 +32,7 @@ The type's block:
+ | 1 | 2 | NET |
+ | 3 | 1 | Category: 1 A, 2 B |
+ | 4 | 1 | Color code, 0-15 |
+-| 5 | 2 | Options: 0x0002 follow all-calls, 0x0004 follow emergency calls on any talkgroup, 0x0020 follow private calls, 0x0040 register with the talkgroups, 0x0080 accept Ambient Listening, 0x0100 accept a kill, 0x0200 no roaming, 0x0400 accept a stun, 0x1000 off-net IP through the system's IP gateway. 0x0001 and 0x0800 are reserved (written 0, kept): listen only and authentication are the header's flags |
++| 5 | 2 | Options: 0x0002 follow all-calls, 0x0004 follow emergency calls on any talkgroup, 0x0020 follow private calls, 0x0040 register with the talkgroups, 0x0080 accept Ambient Listening, 0x0100 accept a kill, 0x0200 no roaming, 0x0400 accept a stun, 0x1000 off-net IP through the system's IP gateway, 0x2000 numeric talkgroup dialing per TS 102 361-2 Annex C. 0x0001 and 0x0800 are reserved (written 0, kept): listen only and authentication are the header's flags |
+ | 7 | 1 | Fallback hold time in seconds, 0 = 30 |
+ | 8 | 4 | Fixed plan: MS transmit Hz of the first channel, 0 = no fixed plan |
+ | 12 | 2 | Fixed plan: the first channel's LCN |
+diff --git a/docs/spec/dmr-trunking.md b/docs/spec/dmr-trunking.md
+index aa4a14c..f459392 100644
+--- a/docs/spec/dmr-trunking.md
++++ b/docs/spec/dmr-trunking.md
+@@ -115,6 +115,9 @@ A grant names a logical physical channel number (LPCN, 1-4094). `t3_plan_lookup`
+    the duplex split, or plus it when the plan says the MS transmits low. Separation codes 0-7: 5, 6.25, 10, 12.5, 15,
+    20, 25, 30 kHz.
+ 
++A Chan_Freq announcement that exactly reverses the two frequencies programmed for its LCN uses the programmed
++direction. Learning still accepts new pairs. The comparison ignores previously learned entries.
++
+ A grant whose channel nothing resolves is not followed. The engine counts it (`unmapped`) and keeps the last such
+ LPCN, so the user can see which channel is missing from the plan.
+ 
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 8e8d6a0..5b29405 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -896,3 +896,9 @@ On the radio (`docs/testing/on-air-coverage.md`, HIL 2026-10-10): zone scan stop
+ watch, the battery saver, the 1750 Hz burst and the roger beep on air; TX inhibit and the TOT warning on the radio's
+ state; VOX only in silence (the `mic_level` hook is unverified); whether PCM beeps play in FM mode is still open
+ (`beep.no_stream` / `beep.blocks` answer that).
++
++### FM sub-audio release
++
++With an RX tone configured, four consecutive negative hardware tone polls close audio immediately.
++The noise hang still applies to carrier-only squelch. This uses the detector's loss of CTCSS or DCS lock.
++The speaker path does not supply raw phase samples, so this does not classify the reverse-burst angle.
+diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
+index 462d5d3..4618d38 100644
+--- a/docs/user/09-dmr.md
++++ b/docs/user/09-dmr.md
+@@ -474,3 +474,9 @@ stun**, **Accept a kill**).
+ 
+ On a system without a key a stun is taken as sent, from any transmitter that sends one: leave **Accept a stun** off
+ there.
++
++### Tier III talkgroup numbers
++
++On systems such as dmrtc that expect dialed groups, enable **ETSI group dialing** on the system in the codeplug
++editor. Keep the decimal group numbers in contacts and RX lists. The radio maps them when subscribing and calling.
++Leave this off for systems using raw IDs. Private contacts and the radio's own DMR ID are unchanged.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 92d6318..4647655 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1721,11 +1721,11 @@ static void test_tone_squelch(void)
+ 	}
+ 	rx_signal(thr - 20, true);
+ 	poll_for(RADIO_POLL_MS);
+-	// The tone goes away for good, carrier stays: closes after the debounce and the close count
++	// A sustained loss of sub-audio closes on the fourth poll even with carrier and long noise hang.
+ 	rx_signal(thr - 20, false);
+ 	poll_for(RADIO_POLL_MS * (RADIO_TONE_OFF_POLLS - 1));
+ 	CHECK(sm.view.state == RS_RX);
+-	poll_for(RADIO_POLL_MS * (1 + RADIO_SQL_CLOSE_POLLS));
++	poll_for(RADIO_POLL_MS);
+ 	CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
+ 
+ 	// Tone without a carrier (noise above the threshold): closed
+diff --git a/tests/host/t3CodeplugTest.c b/tests/host/t3CodeplugTest.c
+index 17ee850..f1d54e8 100644
+--- a/tests/host/t3CodeplugTest.c
++++ b/tests/host/t3CodeplugTest.c
+@@ -249,6 +249,32 @@ static void test_poll_long(void)
+ }
+ 
+ // A trunked channel's talk target and talkgroups (4): its contact and RX group list
++static void test_group_dial_plan(void)
++{
++	radio_t3_setup_t s;
++	uint8_t v[SYS_LEN];
++	fresh();
++	sys_rec(v, "dmrtc", TX, 0x2040, 0, 0);
++	CHECK(codeplug_kv_set(SYS(0), v, sizeof v));
++	chan(ENTRY(0), 0, true, 42, 426025000, 421025000);
++	CHECK(radio_t3_load(0, &s) && s.dial_groups);
++	contact(1, "Main", 314946, CONTACT_GROUP);
++	contact(2, "Local", 3112, CONTACT_GROUP);
++	channel_t ch = { .listen_list = 1, .contact = 1 };
++	radio_t3_talk(&ch, &s);
++	CHECK(s.cfg.ntg == 2 && s.cfg.tg[0].id == 460334 && s.cfg.tg[1].id == 4127);
++	CHECK(s.cfg.tg[0].flags == (T3_TG_TALK | T3_TG_LISTEN));
++	CHECK(radio_t3_group_air(&s, 31121) == 45398 && radio_t3_group_air(&s, 1234567) == 0x1B91FD);
++	CHECK(radio_t3_group_display(&s, 460334) == 314946 && radio_t3_group_display(&s, 314946) == 215695);
++	CHECK(radio_t3_group_air(&s, 0xFFFFFF) == 0xFFFFFF && radio_t3_group_display(&s, 10) == 10);
++	ch.contact = 3;
++	radio_t3_talk(&ch, &s);
++	CHECK(s.talk_private && s.talk_id == 3100001);
++	s.dial_groups = false;
++	radio_t3_talk(&ch, &s);
++	CHECK(s.cfg.tg[0].id == 314946 && radio_t3_group_display(&s, 314946) == 314946);
++}
++
+ static void test_talk(void)
+ {
+ 	radio_t3_setup_t s;
+@@ -522,6 +548,7 @@ int main(void)
+ 	test_supl();
+ #endif
+ 	test_poll_long();
++	test_group_dial_plan();
+ 	test_talk();
+ 	test_chan_limit();
+ 	test_key();
+diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
+index 00224ea..5726043 100644
+--- a/tests/host/t3MsTest.c
++++ b/tests/host/t3MsTest.c
+@@ -432,6 +432,36 @@ static void test_slc(void)
+ 	CHECK(ms.csc_valid && ms.csc == 168, "CSC %u", ms.csc);
+ }
+ 
++static void test_learn_mirror(void)
++{
++	setup();
++	t3_ms_t ms;
++	const t3_chan_t plan[] = { { .lcn = 41, .cc = 0, .rx_hz = 426000000, .tx_hz = 421000000 } };
++	cfg.plan.fixed.base_hz = 0;
++	cfg.plan.table = plan;
++	cfg.plan.ntable = 1;
++	hunt_to_ours(&ms);
++	t3_csbk_t b = { .op = T3_OP_C_BCAST };
++	b.u.bcast.type = T3_ANN_CHAN_FREQ;
++	b.u.bcast.syscode = ours;
++	b.u.bcast.parms2 = 41;
++	t3_cdef_t c = { .chan = 41, .rx_hz = 421000000, .tx_hz = 426000000 };
++	send_mbc(&ms, 1, &b, &c);
++	c.chan = 0; // LCN supplied by the announcement
++	send_mbc(&ms, 1, &b, &c);
++	CHECK(ms.st.learned == 1, "stable orientation on repeat");
++	t3_csbk_t g = grant(T3_OP_TV_GRANT, 41, 1, TG_A, 1u);
++	send(&ms, 1, CC, &g);
++	CHECK(ms.state == T3_FOLLOW && last.chan.rx_hz == 426000000 && last.chan.tx_hz == 421000000,
++	      "mirrored frequencies on LCN 41");
++	adv(&ms, T3_INACTIVE_MS + 100);
++	camp(&ms, 120);
++	c.rx_hz = 424000000;
++	c.tx_hz = 429000000;
++	send_mbc(&ms, 1, &b, &c);
++	CHECK(ms.learned.e[0].rx_hz == c.rx_hz && ms.learned.e[0].tx_hz == c.tx_hz, "new pair retained");
++}
++
+ static void test_learn(void)
+ {
+ 	setup();
+@@ -881,6 +911,7 @@ int main(void)
+ 	test_payload();
+ 	test_nosig();
+ 	test_slc();
++	test_learn_mirror();
+ 	test_learn();
+ 	test_monitor_emergency();
+ 	test_adjacent();
