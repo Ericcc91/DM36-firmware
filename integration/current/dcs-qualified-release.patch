@@ -1,0 +1,134 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -888,6 +888,9 @@
+ #endif
+ 	st->carrier = false;
+ 	st->tone_ok = mode != RADIO_MODE_FM || fd6818_rx_tone_ok(&fd, fd_tone(rx_tone.type));
++	// The driver clears the latch on primary code loss and on retune. A rejection
++	// with the latch still set means the auxiliary detector saw the DCS tail.
++	st->dcs_turnoff = !st->tone_ok && fd.dcs_tail_armed;
+ }
+ 
+ // The speaker hears one of two sources (PTB15, checked on the radio): 1 = the FD6818's audio output directly (FM
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -625,7 +625,7 @@
+ 	return sm->view.ch.rx_tone.type != TONE_NONE && sm->view.ch.mode == RADIO_MODE_FM;
+ }
+ 
+-static void follow_tone(radio_sm_t *sm, bool raw)
++static void follow_tone(radio_sm_t *sm, bool raw, bool dcs_turnoff)
+ {
+ 	bool needed = tone_needed(sm);
+ 	if (!needed) {
+@@ -635,7 +635,9 @@
+ 		sm->tone_count = 0;
+ 		return;
+ 	}
+-	sm->tone_count++;
++	// Confirmed DCS turn-off is stronger evidence than losing a code in a fade.
++	// Two such polls can close audio, but one isolated report cannot.
++	sm->tone_count += (!raw && dcs_turnoff) ? 2u : 1u;
+ 	if (!needed || sm->tone_count >= (raw ? RADIO_TONE_ON_POLLS : RADIO_TONE_OFF_POLLS)) {
+ 		sm->view.tone_ok = raw;
+ 		sm->tone_count = 0;
+@@ -12484,7 +12486,7 @@
+ 	}
+ 
+ 	// Open on carrier (noise below the level's threshold) and the RX tone, both; the monitor overrides (outputs())
+-	follow_tone(sm, st.tone_ok);
++	follow_tone(sm, st.tone_ok, st.dcs_turnoff);
+ 	uint8_t sq = sm->view.squelch;
+ 	uint8_t threshold = radio_sm_squelch_open_below(sq);
+ 	unsigned open_below = threshold + fm_squelch_open_margin(sm, sq);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -83,7 +83,7 @@
+ // counts as heard after RADIO_TONE_ON_POLLS matching polls in a row and as gone after RADIO_TONE_OFF_POLLS missing
+ // polls in a row (the chip's own detector already takes some 100-250 ms to report a match)
+ #define RADIO_TONE_ON_POLLS	2
+-#define RADIO_TONE_OFF_POLLS	4	// reject up to three bad samples, mute during the turn-off burst
++#define RADIO_TONE_OFF_POLLS	4	// a missing code counts once, a confirmed DCS turn-off twice
+ 
+ // RSSI moves smaller than this don't bump the view serial (the snapshot still carries the latest value)
+ #define RADIO_RSSI_DEADBAND_DB	2
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -790,7 +790,9 @@
+ After bits 11:10 confirm the expected polarity with bit 1 clear, a sustained 134.4 Hz indication on bit 1 can
+ close the gate even if 0x0C still reports a code. Retuning or losing the code resets this check. A secondary
+ detector that never confirms the code leaves normal tone gating in place. Test both polarities against a
+-repeater on each RF revision. This does not measure CTCSS phase.
++repeater on each RF revision. Two qualified tail indications close the audio, while ordinary loss still
++needs four consecutive polls. Each tail indication counts as two lost polls and any good poll resets the count.
++This does not measure CTCSS phase.
+ 
+ The C7000 does the FM modulation (two-point, `modem-hrc7000.md`) and makes the TX sub-audio. Receive tones come from
+ the FD6818: the speaker switch (PTB15) takes the FD6818's audio away from the C7000's ADC in FM receive, so the C7000's
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -27,6 +27,7 @@
+ 	bool carrier;		// the chip's own squelch says carrier (if it has one)
+ 	bool tone_ok;		// the RX sub-audio tone or code matches (true when none is set)
+ 	bool rx_unlocked;	// receiver confirmed its synthesizer is unlocked
++	bool dcs_turnoff;	// confirmed 134.4 Hz DCS tail, separate from ordinary code loss
+ } radio_status_t;
+ 
+ typedef struct {
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -602,7 +602,7 @@
+ 		chip.regs[0x60] = 0xFFFF;
+ 		CHECK(fd6818_rx_tone_ok(&dev, type)); // ignore a floating bus
+ 		chip.regs[0x60] = match | 2u;
+-		CHECK(!fd6818_rx_tone_ok(&dev, type)); // code persists during tail
++		CHECK(!fd6818_rx_tone_ok(&dev, type) && dev.dcs_tail_armed); // code persists during tail
+ 		chip.regs[0x60] = 2;
+ 		CHECK(!fd6818_rx_tone_ok(&dev, type));
+ 		fd6818_set_rx_tone(&dev, type, 023);
+@@ -610,7 +610,7 @@
+ 		chip.regs[0x60] = match;
+ 		CHECK(fd6818_rx_tone_ok(&dev, type));
+ 		chip.regs[0x0C] = 0;
+-		CHECK(!fd6818_rx_tone_ok(&dev, type));
++		CHECK(!fd6818_rx_tone_ok(&dev, type) && !dev.dcs_tail_armed); // ordinary loss
+ 		chip.regs[0x0C] = inv ? 0x8000 : 0x4000;
+ 		chip.regs[0x60] = 2;
+ 		CHECK(fd6818_rx_tone_ok(&dev, type)); // new call
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1711,6 +1711,27 @@
+ 	poll_for(RADIO_POLL_MS);		// one poll of a match is not enough
+ 	CHECK(sm.view.state == RS_IDLE);
+ 	poll_for(RADIO_POLL_MS * (RADIO_TONE_ON_POLLS - 1));
++	CHECK(sm.view.state == RS_RX && hw.audio && sm.view.tone_ok);
++
++	// A single tail indication must not mute speech or carry over to a later poll.
++	rx_signal(thr - 20, false);
++	hw.st.dcs_turnoff = true;
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	rx_signal(thr - 20, true);
++	hw.st.dcs_turnoff = false;
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	// A confirmed DCS tail closes ahead of normal tone loss, despite a strong carrier.
++	rx_signal(thr - 20, false);
++	hw.st.dcs_turnoff = true;
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
++	hw.st.dcs_turnoff = false;
++	rx_signal(thr - 20, true);
++	poll_for(RADIO_POLL_MS * RADIO_TONE_ON_POLLS);
+ 	CHECK(sm.view.state == RS_RX && hw.audio && sm.view.tone_ok);
+ 
+ 	// The flag chatters: short drop-outs keep the squelch open
