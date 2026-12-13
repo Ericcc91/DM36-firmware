@@ -1,5 +1,127 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 9fb1a33..570012c 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -181,6 +181,12 @@ static uint8_t amp_users;
+ static void speaker_source(void);
+ static void rx_gate(void);
+ static void speaker_pcm(bool on);
++#ifndef BOARD_DMR_AMP_GATE
++#define BOARD_DMR_AMP_GATE	0
++#endif
++#if BOARD_DMR_AMP_GATE && CONFIG_DMR
++static void speaker_activity(bool active);
++#endif
+ static void ring_play(void);
+ static void amp(uint8_t who, bool on);
+ static void audio(bool on);
+@@ -478,6 +484,9 @@ static void init(void)
+ 
+ 	hrc_dmr_board_init(&modem, &dmr_board);
+ 	hrc_audio_pcm_attach(&modem, speaker_pcm);
++#if BOARD_DMR_AMP_GATE && CONFIG_DMR
++	hrc_audio_pcm_watch(speaker_activity);
++#endif
+ 	hrc_fm_rx_attach(&modem);
+ #if CONFIG_APRS_AFSK || CONFIG_CW
+ 	hrc_afsk_attach(&modem, &afsk_board);
+@@ -525,6 +534,12 @@ static void set_mode(radio_mode_t m)
+ 		fd6818_set_mode(&fd, FD6818_MODE_FM);
+ 		hrc7000_fm_idle(&modem);
+ 		mode = RADIO_MODE_FM;
++#if BOARD_DMR_AMP_GATE && CONFIG_DMR
++		// A beep can keep the same PCM route across a digital to FM change.
++		uint32_t irq = hrc_irq_save();
++		speaker_activity(true);
++		hrc_irq_restore(irq);
++#endif
+ 		if (BOARD_FM_AF_GATED) {
+ 			fm_af_ready = true;
+ 		}
+@@ -943,20 +958,14 @@ static void aprs_listen_route(bool on)
+ }
+ #endif
+ 
+-#ifndef BOARD_DMR_AMP_GATE
+-#define BOARD_DMR_AMP_GATE	0
+-#endif
+-
+-// DMR receive between words (BOARD_DMR_AMP_GATE): the amp goes off after AMP_GATE_HOLD quiet decoded frames and on
+-// at the first loud one, which is decoded ahead of its playback. Only while receive audio and its PCM alone hold it
+-#define AMP_GATE_PEAK	400	// a frame peak above this is speech; the decoder's silence peaks at 10-72
+-#define AMP_GATE_HOLD	6u	// bridge short gaps within words
+-static bool amp_gated;
++// FD6818 AF must remain live for demodulation. Mute only the speaker during
++// sustained quiet on a digital PCM route (hardware-dm36.md 9.2).
++#define AMP_GATE_HOLD	8u	// 20 ms blocks, long enough to play the FIFO and bridge short gaps
+ static uint8_t amp_gate_quiet;
+ 
+ static void amp_pin(void)
+ {
+-	bool gate = BOARD_DMR_AMP_GATE && amp_gated && (amp_users & (uint8_t)~(AMP_RADIO | AMP_PCM)) == 0;
++	bool gate = BOARD_DMR_AMP_GATE && amp_gate_quiet == AMP_GATE_HOLD && amp_users == AMP_PCM;
+ #ifdef BOARD_VOLUME_HEADER
+ 	gate = gate || vol_muted;
+ #endif
+@@ -967,35 +976,27 @@ static void amp(uint8_t who, bool on)
+ {
+ 	uint32_t s = hrc_irq_save();
+ 	amp_users = on ? (uint8_t)(amp_users | who) : (uint8_t)(amp_users & ~who);
+-	if (BOARD_DMR_AMP_GATE && !(amp_users & AMP_PCM)) {
+-		amp_gated = false;	// the call's PCM has ended: the next one starts with the amp on
++	if (BOARD_DMR_AMP_GATE && amp_users != AMP_PCM) {
++		// A new call or another speaker owner starts with the amplifier on.
+ 		amp_gate_quiet = 0;
+ 	}
+ 	amp_pin();
+ 	hrc_irq_restore(s);
+ }
+ 
+-#if BOARD_DMR_AMP_GATE
+-// The FD6818's AF output, which the modem needs in DMR, reaches the speaker amp after the volume control and hisses
+-// at -55 dBFS with no speech; amp off is the -97 dBFS floor (hardware-dm36.md 9.2)
+-void hrc_vocoder_rx_frame(const int16_t *pcm)
++#if BOARD_DMR_AMP_GATE && CONFIG_DMR
++// The PCM task calls this with IRQs masked just before publishing the block.
++// The first voice or beep wakes the amplifier ahead of its FIFO playback.
++static void speaker_activity(bool active)
+ {
+-	int peak = 0;
+-	for (unsigned i = 0; i < VOCODER_FRAME_SAMPLES; i++) {
+-		int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+-		peak = v > peak ? v : peak;
+-	}
+-	uint32_t s = hrc_irq_save();
+-	if (peak > AMP_GATE_PEAK) {
++	bool muted = amp_gate_quiet == AMP_GATE_HOLD;
++	if (active || mode != RADIO_MODE_DMR || transmitting || amp_users != AMP_PCM) {
+ 		amp_gate_quiet = 0;
+-		amp_gated = false;
+-	} else {
+-		if (amp_gate_quiet < AMP_GATE_HOLD)
+-			amp_gate_quiet++;
+-		amp_gated = amp_gate_quiet == AMP_GATE_HOLD;
++	} else if (!muted) {
++		amp_gate_quiet++;
+ 	}
+-	amp_pin();
+-	hrc_irq_restore(s);
++	if (muted != (amp_gate_quiet == AMP_GATE_HOLD))
++		amp_pin();
+ }
+ #endif
+ 
+@@ -1078,7 +1079,7 @@ static void ring_play(void)
+ }
+ 
+ // Speaker PCM (a beep, DMR voice): the codec plays the CPU's samples from the prompt FIFO, the speaker listens to the
+-// codec, and the amplifier stays on for it whatever the squelch does. The modem's own FM playback is not used
++// codec, and the PCM route owns the amplifier independently of squelch. The modem's own FM playback is not used
+ static void speaker_pcm(bool on)
+ {
+ 	uint32_t s = hrc_irq_save();	// the AUDIO_CONTROL shadow is shared with the audio task
 diff --git a/boards/dm36/pins.h b/boards/dm36/pins.h
-index 03a9418..92a1b69 100644
+index 03a9418..e1fa5b5 100644
 --- a/boards/dm36/pins.h
 +++ b/boards/dm36/pins.h
 @@ -1,5 +1,6 @@
@@ -14,75 +136,114 @@ index 03a9418..92a1b69 100644
  #define BOARD_AFSK_AMP_PER_LEVEL 55u // retain the DM-36 level with its mode-selected microphone path
  #define BOARD_FM_AF_GATED        1
 -#define BOARD_DMR_AMP_GATE       1 // speaker amp off between words in DMR receive (radio_dm32.c)
-+#define BOARD_DMR_AMP_GATE       0 // soft speech must not switch the amplifier off during a call
++#define BOARD_DMR_AMP_GATE       1 // use the mixed speaker PCM ahead of playback, including soft speech and beeps
  
  // DMR key-up: the PA comes up from its own drive without a boost, as stock writes one drive (hardware-dm36.md 8.3).
  // At the lowest UHF power setting the SDR measured 0.4 dB overshoot, up 0.86 ms before the first symbol, where the
 diff --git a/boards/dm36/tests/receiveControlTest.c b/boards/dm36/tests/receiveControlTest.c
-index b25e9d5..3a5004d 100644
+index b25e9d5..50283a1 100644
 --- a/boards/dm36/tests/receiveControlTest.c
 +++ b/boards/dm36/tests/receiveControlTest.c
-@@ -144,52 +144,27 @@ static void test_volume_knob(void)
+@@ -144,53 +144,69 @@ static void test_volume_knob(void)
  	}
  }
  
 -static void frames(int16_t level, unsigned n)
--{
++static void quiet_blocks(unsigned n)
+ {
 -	int16_t pcm[VOCODER_FRAME_SAMPLES] = { 0 };
 -	pcm[7] = level;
 -	while (n-- > 0) {
 -		hrc_vocoder_rx_frame(pcm);
 -	}
--}
--
++	while (n--)
++		speaker_activity(false);
+ }
+ 
 -static void test_dmr_amp_gate(void)
 +static void test_quiet_receive(void)
  {
-+	// The optional level gate cuts soft syllables even with the knob above zero.
-+	_Static_assert(!BOARD_DMR_AMP_GATE, "keep the speaker active for the whole call");
- 	vol_muted = false;
- 	audio(true);
+-	vol_muted = false;
+-	audio(true);
++	set_mode(RADIO_MODE_DMR);
++	audio(false);
++	volume(50);
++	quiet_blocks(20);
++	assert(!amplifier);
  	speaker_pcm(true);
  	assert(amplifier);
 -	frames(-900, 3);
 -	frames(400, AMP_GATE_HOLD - 1u);
--	assert(amplifier);
++	unsigned before = rf_volume_writes;
++	quiet_blocks(7);
++	assert(amplifier);
++	speaker_activity(true);
++	quiet_blocks(7);
+ 	assert(amplifier);
 -	frames(72, 1);
 -	assert(!amplifier);	// Sustained silence
 -	frames(0, 50);
--	assert(!amplifier);
++	quiet_blocks(1);
++	assert(!amplifier && af == 0x6943 && rf_volume_writes == before);
++	quiet_blocks(300);
+ 	assert(!amplifier);
 -	frames(-401, 1);
 -	assert(amplifier);	// the first speech frame
 -	frames(0, AMP_GATE_HOLD);
--	assert(!amplifier);
++	speaker_activity(true);
++	assert(amplifier);
++	quiet_blocks(8);
++	volume(0);
++	speaker_activity(true);
++	assert(!amplifier);
++	volume(50);
++	assert(amplifier);
++	quiet_blocks(8);
+ 	assert(!amplifier);
  	amp(AMP_SIDE, true);
 -	assert(amplifier);	// any other user keeps it on
++	quiet_blocks(8);
++	assert(amplifier);
  	amp(AMP_SIDE, false);
--	assert(!amplifier);
++	quiet_blocks(8);
+ 	assert(!amplifier);
 -	speaker_pcm(false);
 -	speaker_pcm(true);
 -	assert(amplifier);	// the next call starts on
 -	frames(0, AMP_GATE_HOLD);
--	assert(!amplifier);
++	amp(AMP_BCAST, true);
 +	assert(amplifier);
- 	speaker_pcm(false);
-+	assert(amplifier); // the receive route still owns the speaker
- 	audio(false);
++	amp(AMP_BCAST, false);
++	transmitting = true;
++	quiet_blocks(10);
++	assert(amplifier);
++	transmitting = false;
++	quiet_blocks(8);
  	assert(!amplifier);
+ 	speaker_pcm(false);
+-	audio(false);
+-	assert(!amplifier);
 -	frames(0, AMP_GATE_HOLD); // The decoder primed silence before the PCM output opened.
  	speaker_pcm(true);
--	assert(!amplifier);
--	frames(401, 1);
- 	assert(amplifier);
- 	speaker_pcm(false);
-+	assert(!amplifier);
- 	amp(AMP_BCAST, true);
--	assert(amplifier);	// no call: the broadcast receiver is untouched
 +	assert(amplifier);
- 	amp(AMP_BCAST, false);
++	quiet_blocks(8);
+ 	assert(!amplifier);
+-	frames(401, 1);
++	set_mode(RADIO_MODE_FM);
++	quiet_blocks(10);
+ 	assert(amplifier);
++	audio(true);
+ 	speaker_pcm(false);
+-	amp(AMP_BCAST, true);
+-	assert(amplifier);	// no call: the broadcast receiver is untouched
+-	amp(AMP_BCAST, false);
++	assert(amplifier);
++	audio(false);
++	assert(!amplifier);
  }
  
-@@ -264,7 +239,7 @@ int main(void)
+ static void test_airband_and_voice_volume(void)
+@@ -264,7 +280,7 @@ int main(void)
  	test_mode_change();
  	test_aprs_receive_mute();
  	test_volume_knob();
@@ -91,7 +252,7 @@ index b25e9d5..3a5004d 100644
  	set_mode(RADIO_MODE_DMR);
  	audio(true);
  	volume(50);
-@@ -272,7 +247,7 @@ int main(void)
+@@ -272,7 +288,7 @@ int main(void)
  	assert(amplifier);
  	volume(0);
  	assert(!amplifier);
@@ -100,7 +261,7 @@ index b25e9d5..3a5004d 100644
  	speaker_pcm(false);
  	speaker_pcm(true);
  	amp(AMP_SIDE, true);
-@@ -287,6 +262,6 @@ int main(void)
+@@ -287,6 +303,6 @@ int main(void)
  	assert(!amplifier);
  	test_airband_and_voice_volume();
  	test_low_band_fm();
@@ -109,7 +270,7 @@ index b25e9d5..3a5004d 100644
  	return 0;
  }
 diff --git a/docs/spec/hardware-dm36.md b/docs/spec/hardware-dm36.md
-index 7b0357c..0f0f86c 100644
+index 7b0357c..de5d442 100644
 --- a/docs/spec/hardware-dm36.md
 +++ b/docs/spec/hardware-dm36.md
 @@ -92,7 +92,7 @@ Airband uses the FD6818 AM demodulator and the HR_C7000 monitor path. The RF chi
@@ -117,7 +278,151 @@ index 7b0357c..0f0f86c 100644
  ### 9.2 DMR receive hiss
  
 -In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The board turns the amplifier off after six decoded voice frames whose peaks stay at or below 400, and back on at the first louder frame. The decoder's silent frames peak at 10–72. The gate applies only while DMR receive audio alone holds the amplifier.
-+In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The former six-frame peak gate could mute soft speech along with the hiss. The amplifier now stays on during an active receive session even in quiet passages. The volume knob can still mute it. Background hiss may be audible during pauses.
++In DMR the FD6818 AF output stays on because the modem demodulates it, and it also reaches the speaker amplifier after the volume control. With the amplifier on and no speech, the speaker line measured -55 dBFS. Muting the FD6818 AF output, or turning the amplifier off, brought it to the -97 dBFS floor. Cutting the codec output mid-call removed the voice but not the hiss. The former six-frame peak gate could mute soft speech along with the hiss. The DM36 now watches the mixed PCM queue in digital receive. Eight consecutive 20 ms blocks with peaks at most 72 and RMS at most 24 mute the speaker amplifier. Any block above either threshold wakes it before FIFO playback. The volume knob can always mute the speaker. The modem input remains live. Hiss during speech and the thresholds for quiet voices need a handset check.
  
  ### 9.3 ADC connections
  
+diff --git a/platform/hrc7000/audio_pcm.c b/platform/hrc7000/audio_pcm.c
+index 16a733d..c3a7fd9 100644
+--- a/platform/hrc7000/audio_pcm.c
++++ b/platform/hrc7000/audio_pcm.c
+@@ -58,6 +58,7 @@ static volatile int8_t mic_ready = -1;		// block index ready for the task
+ 
+ static hrc7000_t *modem;
+ static void (*speaker_pcm_cb)(bool on);
++static void (*activity_cb)(bool active);
+ static TaskHandle_t task;
+ static audio_block_cb_t block_cb;
+ static void *block_ctx;
+@@ -196,6 +197,26 @@ static void fifo_tick(void)
+ 	}
+ }
+ 
++void hrc_audio_pcm_watch(void (*activity)(bool active))
++{
++	activity_cb = activity;
++}
++
++// The silent decoder can still peak at 72. Also detect sustained low-level
++// speech (RMS above 24) and brief transients in the final mix. The early
++// return bounds the sum even for an input sample of INT16_MIN.
++static bool speaker_active(const int16_t *pcm)
++{
++	uint32_t energy = 0;
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		int32_t v = pcm[i];
++		if (v > 72 || v < -72)
++			return true;
++		energy += (uint32_t)(v * v);
++	}
++	return energy > 24u * 24u * AUDIO_BLOCK_SAMPLES;
++}
++
+ static void audio_task(void *arg)
+ {
+ 	(void)arg;
+@@ -225,9 +246,13 @@ static void audio_task(void *arg)
+ 		for (uint32_t i = 0; i < AUDIO_BLOCK_SAMPLES && !loud; i++) {
+ 			loud = q[i] != 0;
+ 		}
++		// Keep the FIFO's exact nonzero accounting independent of the amplifier.
++		bool active = activity_cb && loud && speaker_active(q);
+ 		// A gate edge emptied the queue during cb(): this block is stale. Otherwise publish if space is ready now.
+ 		s = hrc_irq_save();
+ 		if (gen == spk_gen && next != spk_tail) {
++			if (activity_cb && running && spk_routed && !tx_gated && !fifo_held)
++				activity_cb(active);
+ 			spk_loud[spk_head] = loud;
+ 			spk_head = next;
+ 		}
+@@ -251,6 +276,10 @@ void hrc_audio_pcm_hold(bool on)
+ 	if (fifo_held != on) {
+ 		fifo_settling = false;	// another FIFO owner may write during even a brief hold
+ 	}
++	// On release, anything queued by the other owner may play before the
++	// next producer callback. Let it wake a quiet speaker in advance.
++	if (!on && fifo_held && activity_cb && running && spk_routed && !tx_gated && spk_head != spk_tail)
++		activity_cb(true);
+ 	fifo_held = on;
+ 	hrc_irq_restore(s);
+ }
+diff --git a/platform/hrc7000/audio_pcm.h b/platform/hrc7000/audio_pcm.h
+index 0fab4b0..44692dc 100644
+--- a/platform/hrc7000/audio_pcm.h
++++ b/platform/hrc7000/audio_pcm.h
+@@ -16,6 +16,9 @@
+ // Once, from the radio init, after the modem is attached. speaker_pcm(on) switches the modem's speaker source between
+ // its FM demodulator and the CPU's PCM buffer (the radio owns the AUDIO_CONTROL bits); it runs with interrupts on
+ void hrc_audio_pcm_attach(hrc7000_t *modem, void (*speaker_pcm)(bool on));
++// Optionally register at board init. Called with interrupts off for accepted
++// speaker blocks before playback. The callback must be short and nonblocking.
++void hrc_audio_pcm_watch(void (*activity)(bool active));
+ // Keep speaker PCM out of the prompt FIFO while another user owns it (APRS AFSK); what is queued plays after
+ void hrc_audio_pcm_hold(bool on);
+ 
+diff --git a/tests/host/hrc7000PcmTest.c b/tests/host/hrc7000PcmTest.c
+index 226af4f..cf8daff 100644
+--- a/tests/host/hrc7000PcmTest.c
++++ b/tests/host/hrc7000PcmTest.c
+@@ -257,13 +257,60 @@ static void test_callback_edges(void)
+ 		CHECK(!irq_off, "callback edge %u restores interrupt state", edge);
+ 	}
+ }
++static unsigned notifications;
++static bool last_active;
++static void activity(bool active)
++{
++	assert(irq_off && !in_irq);
++	notifications++;
++	last_active = active;
++}
++
++static void test_speaker_activity(void)
++{
++	int16_t pcm[AUDIO_BLOCK_SAMPLES] = { 0 };
++	pcm[7] = -72;
++	CHECK(!speaker_active(pcm), "isolated decoder noise");
++	pcm[7] = 73;
++	CHECK(speaker_active(pcm), "brief onset");
++	pcm[7] = INT16_MIN;
++	CHECK(speaker_active(pcm), "negative full scale");
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
++		pcm[i] = i % 2 ? -25 : 25;
++	CHECK(speaker_active(pcm), "low-level sustained audio");
++
++	reset();
++	hrc_audio_pcm_watch(activity);
++	value = 0; produce();
++	CHECK(notifications == 1 && !last_active && !hrc_audio_pcm_spk_pending(), "silence");
++	value = 12; produce();
++	CHECK(notifications == 2 && !last_active && hrc_audio_pcm_spk_pending(), "quiet PCM still drains");
++	value = -40; produce();
++	CHECK(notifications == 3 && last_active, "soft speaker mix wakes before playback");
++	value = 0; produce();
++	CHECK(notifications == 3, "full queue ignores discarded block");
++	for (unsigned edge = 1; edge <= 3; edge++) {
++		reset(); action = edge; produce();
++		CHECK(notifications == 3, "canceled block ignored on edge %u", edge);
++	}
++	reset(); hrc_audio_pcm_speaker(false); produce();
++	CHECK(notifications == 3, "unrouted speaker");
++	reset(); gated = true; hrc_audio_pcm_tx_gate(); produce();
++	CHECK(notifications == 3, "TX gate");
++	reset(); hrc_audio_pcm_hold(true); produce();
++	CHECK(notifications == 3, "another FIFO owner");
++	hrc_audio_pcm_hold(false);
++	CHECK(notifications == 4 && last_active, "queued beep wakes on resume");
++	hrc_audio_pcm_watch(NULL);
++}
++
+ int main(void)
+ {
+ 	(void)hrc_timer_ack; (void)hrc_timer_periodic; (void)hrc_timer_oneshot; (void)hrc_timer_stop;
+ 	static uint32_t regs[0x1000 / 4];
+ 	hrc7000_t m = { .regs = regs };
+ 	hrc_audio_pcm_attach(&m, NULL);
+-	test_timer(); test_decoder(); test_cancel(); test_callback_edges();
++	test_timer(); test_decoder(); test_cancel(); test_callback_edges(); test_speaker_activity();
+ 	hrc_audio_pcm_stop();
+ 	CHECK(!timer_on, "stop disarms timer");
+ 	printf("hrc7000PcmTest: %u checks, %u failures\n", checks, failures);

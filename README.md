@@ -10,6 +10,14 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 
+## Siseo durante las pausas de recepción digital
+
+El DM36 silencia el amplificador del altavoz tras 160 ms de audio digital muy bajo.
+La primera sílaba o tono que supere el umbral lo reactiva antes de salir por el altavoz.
+La entrada del módem permanece activa. El ajuste es automático y conserva el silencio
+con el volumen a cero. Puede quedar siseo mientras se escucha la voz. Falta comprobar
+en el equipo la reducción de ruido y la reproducción de voces muy suaves.
+
 ## Recepción P25 en redes simulcast
 
 La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.

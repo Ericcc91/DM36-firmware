@@ -90,7 +90,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_build_current.py
           python3 -m unittest discover -s tests -p test_dm36_codec.py
           cd build/dm36/tests/host
-          tests="txBandsTest preflashTest receiveControlTest audioRouteTest fd6818Test cpsFastTest
+          tests="txBandsTest preflashTest receiveControlTest audioRouteTest hrc7000PcmTest fd6818Test cpsFastTest
             p25Test radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
             keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
             radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest
@@ -175,6 +175,8 @@ jobs:
           Incluye la imagen P25 Phase 2 experimental (-p25p2), seleccionada por defecto en el flasher. Recibe llamadas de grupo sin cifrar en canales P25T. Su TX requiere una compilación con calibración RF medida. Esta imagen omite M17 y la repetición de llamadas DMR para ajustar la RAM; la imagen Full anterior se conserva entre los archivos de la versión. La interoperabilidad RF sigue siendo experimental.
 
           Admite los códecs de fábrica DM36.NRFB.01.015, .020 y .026 desde el respaldo del propio radio. Cada versión conserva su perfil y sus comprobaciones SHA-256. Las herramientas y el flasher reubican las tablas de la .026 dentro de la memoria reservada. Las pruebas de software cubren los tres perfiles y se validó además el respaldo real .015 proporcionado.
+
+          En recepción digital, el DM36 silencia el amplificador tras 160 ms de audio muy bajo y lo reactiva con la voz o un tono para reducir el siseo entre frases. Puede persistir ruido durante el habla. Falta comprobar la mejora en el radio.
 
           D-STAR incorpora el audio de Jeff Gustafson (jeffgus, b50da3a8). El tono inicial es Treble (Agudos). Para omitir el filtro, vuelve a seleccionar Normal. Low cut y Bright conservan sus ajustes. La comparación con un receptor físico sigue pendiente. El tema Black/orange sigue disponible.
 
