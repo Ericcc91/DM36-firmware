@@ -158,3 +158,7 @@ Si una red convierte el TG 314946 en 215695, activa **Marcación ETSI de grupos 
 Mantén la pareja RX y TX del abonado en la tabla de cada LCN. Con el aprendizaje activo, si el sitio anuncia exactamente esa pareja al revés, el radio mantiene la dirección programada. Una pareja nueva se sigue aprendiendo.
 
 En FM, el audio se silencia después de cuatro lecturas consecutivas sin el tono configurado. Falta comprobar la respuesta del detector de la radio ante los cierres PL y DCS en repetidores reales.
+
+### P25 ADP (ARC4-40)
+
+En el CPS, crea una clave **P25 ADP (ARC4-40)** de diez dígitos hexadecimales, selecciónala en **Encryption** del canal P25 y escribe el codeplug. Usa el mismo ID y la misma clave en ambos equipos. Los canales convencionales transmiten y reciben. En sistemas troncalizados, la clave se usa para recibir voz de fase 1.

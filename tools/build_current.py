@@ -494,6 +494,7 @@ def main():
 	if args.board == 'dm36':
 		run('git', 'apply', '--binary', PATCH_DIR / 'tier3-group-dialing-and-fm-release.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-turnoff.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-adp.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
