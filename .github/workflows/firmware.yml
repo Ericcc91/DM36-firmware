@@ -176,7 +176,7 @@ jobs:
 
           Admite los códecs de fábrica DM36.NRFB.01.015, .020 y .026 desde el respaldo del propio radio. Cada versión conserva su perfil y sus comprobaciones SHA-256. Las herramientas y el flasher reubican las tablas de la .026 dentro de la memoria reservada. Las pruebas de software cubren los tres perfiles y se validó además el respaldo real .015 proporcionado.
 
-          Incluye tono TX D-STAR seleccionable (Normal, Low cut y Bright) y tema Black/orange. Normal conserva el audio anterior; los otros perfiles reducen graves antes del codificador. La preferencia se guarda y se aplica en la siguiente transmisión. La comparación de audio con receptores Icom sigue pendiente.
+          D-STAR incorpora el audio de Jeff Gustafson (jeffgus, b50da3a8). El tono inicial es Treble (Agudos). Para omitir el filtro, vuelve a seleccionar Normal. Low cut y Bright conservan sus ajustes. La comparación con un receptor físico sigue pendiente. El tema Black/orange sigue disponible.
 
           Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
 

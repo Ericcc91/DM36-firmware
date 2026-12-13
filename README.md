@@ -60,11 +60,15 @@ Menú Morse generado por el simulador del firmware:
 paletas de burbujas más y se pueden elegir los diseños anteriores. RadioFoundry y Factory Classic usan rosa
 con el tema predeterminado. Noche, Alto contraste y Negro/naranja siguen disponibles como temas de pantalla.
 
-En **Settings → Talk & listen → D-STAR TX tone**, **Normal** conserva el sonido anterior,
-**Low cut** reduce los graves y **Bright** ofrece una reducción mayor. La selección se guarda
-y se aplica en la siguiente pulsación de PTT. **Mic gain** sigue controlando el nivel.
-Para comparar con un Icom, empieza con **Low cut** y mantén el mismo nivel de micrófono;
-la mejora percibida debe comprobarse con el radio receptor.
+En **Settings → Talk & listen → D-STAR TX tone**, **Treble (Agudos)** reduce los graves profundos y
+realza la voz. Es el nuevo ajuste inicial. Si antes tenías **Normal**, selecciona **Normal** de nuevo
+para desactivar la ecualización. **Low cut** y **Bright** conservan su ajuste. El cambio se guarda y
+se aplica en la siguiente pulsación de PTT.
+
+Adaptación del [audio D-STAR de Jeff Gustafson (jeffgus)](https://github.com/jeffgus/DM32-nxdn-p25/releases/tag/v2026.12.13-b50da3a8).
+El preamplificador digital de D-STAR usa +30 dB con limitador de picos. **Mic gain** sigue ajustando el nivel.
+El codificador realza los armónicos de la voz cuando distingue el habla del ruido de fondo.
+La calidad de este cambio queda pendiente de escucha en un receptor físico.
 
 En **Settings → Display → Theme → Night Shift Green** (en español, **Noche (verde)**),
 el texto y los indicadores aparecen en verde sobre negro. Al cambiar de tema se recuperan

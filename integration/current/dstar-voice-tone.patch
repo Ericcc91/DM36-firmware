@@ -1,0 +1,692 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 4cee7d4..39dcd07 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -1214,7 +1214,7 @@ const hal_radio_t dm32_radio = {
+ 	.status = status,
+ 	.audio = audio,
+ #if CONFIG_DSTAR
+-	.dstar_mic_preamp_q8 = 512u,	// +6 dB for the quiet microphone PCM path
++	.dstar_mic_preamp_q8 = 8192u,	// D-STAR only, +30 dB before the per-block peak limiter
+ #endif
+ 	.fm_squelch_l1_margin = 2,	// loosen level 1 within the close hysteresis
+ #ifdef BOARD_VOLUME_HEADER
+diff --git a/core/dstar/ambe2400.c b/core/dstar/ambe2400.c
+index b6a5bb0..9186e66 100644
+--- a/core/dstar/ambe2400.c
++++ b/core/dstar/ambe2400.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: ISC
+ // Copyright (c) 2026 lyra XE1POC
++// D-STAR TX audio adapted from Jeff Gustafson (jeffgus), b50da3a8.
+ // First-generation AMBE fixed-point reconstruction from mbelib's ISC description and tables.
+ #include "ambe2400.h"
+ 
+@@ -15,6 +16,14 @@
+ #define PREDICT 21299   // 0.65 in Q15
+ #define Q11 2048
+ #define RX_HEADROOM (Q11 / 2)
++// Voiced speech is let through with more upper-band voicing (mbe_est_state_t.confident) only this far above the
++// background, in frame_level units (3/8 dB): a fan or a motor's hum is periodic enough to pass the periodic score
++// alone and came out as a buzz between words (off air 2026-12-12)
++#ifndef GATE_ABOVE
++#define GATE_ABOVE 18		// 6.75 dB: tuned against a phone memo with hum mixed in (pauses voiced as before the change)
++#endif
++#define FLOOR_RISE 4		// the floor creeps up one unit every this many frames (about 4.7 dB a second)
++#define CONFIDENT (-1200)
+ 
+ static const uint8_t positions[9][9] = {
+ 	{0,1,2,3,4,5,48},
+@@ -176,6 +185,8 @@ void dstar_ambe_reset(dstar_ambe_t *c)
+ {
+ 	memset(&c->history, 0, sizeof(c->history));
+ 	mbe_est_init(&c->estimate);
++	c->floor = INT16_MAX;
++	c->rise = 0;
+ 	mbe_mem_t m = synth_mem(c);
+ 	mbe_synth_init(&m);
+ }
+@@ -224,12 +235,42 @@ static unsigned pitch_code(int target)
+ 	return lo > 0 && target - period4[lo - 1] <= (int)period4[lo] - target ? lo - 1 : lo;
+ }
+ 
++// A frame's energy as log2 in eighths (one unit 3/8 dB); 0 for silence
++static int16_t frame_level(const int16_t pcm[MBE_FRAME_LEN])
++{
++	uint32_t sum = 0;
++	for (unsigned i = 0; i < MBE_FRAME_LEN; i++)
++		sum += (uint32_t)((int32_t)pcm[i] * pcm[i]) >> 10;	// at most 160 * 2^20: no overflow
++	if (sum < 8u)
++		return 0;
++	unsigned msb = 31u - (unsigned)__builtin_clz(sum);
++	return (int16_t)((msb << 3) | ((sum >> (msb - 3u)) & 7u));
++}
++
++// Whether this frame is speech well above the background, which the encoder follows: down at once, up slowly
++static bool above_background(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN])
++{
++	int16_t level = frame_level(pcm);
++	if (level < c->floor) {
++		c->floor = level;
++		c->rise = 0;
++	} else if (++c->rise >= FLOOR_RISE) {
++		c->floor++;
++		c->rise = 0;
++	}
++	return level >= c->floor + GATE_ABOVE;
++}
++
+ void dstar_ambe_encode(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN], uint8_t bits[DSTAR_AMBE_BITS])
+ {
+ 	uint16_t b[9] = {0};
+ 	int32_t residual[MBE_MAXL], r[8], g[8], dct[6];
+ 	mbe_params_t *p = &c->params;
+ 	mbe_est_t e;
++	// D-STAR's upper bands came out voiced far less than an Icom's on the same voice (15-58 % against 69-97 % above
++	// 2 kHz, off air 2026-12-12), which sounds muffled. A clearly periodic frame (-1200: above noise and pauses,
++	// median -3700 and -2400; below most speech, median -700) well above the background is voiced more readily
++	c->estimate.confident = above_background(c, pcm) ? CONFIDENT : 0;
+ 	mbe_est_frame(&c->estimate, pcm, c->scratch, &e);
+ 	if (e.zero) {
+ 		b[0] = 124;
+diff --git a/core/dstar/ambe2400.h b/core/dstar/ambe2400.h
+index 26fe79a..9bcd67d 100644
+--- a/core/dstar/ambe2400.h
++++ b/core/dstar/ambe2400.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 lyra XE1POC
++// D-STAR TX audio adapted from Jeff Gustafson (jeffgus), b50da3a8.
+ #ifndef DSTAR_AMBE2400_H
+ #define DSTAR_AMBE2400_H
+ 
+@@ -22,6 +23,8 @@ typedef struct {
+ 	mbe_frame_t previous, current;
+ 	mbe_params_t params;
+ 	int32_t scratch[MBE_BUF_WORDS];
++	int16_t floor;		// the background's level (frame_level), tracked by the encoder; INT16_MAX: none yet
++	uint8_t rise;		// frames since the floor last rose
+ } dstar_ambe_t;
+ 
+ enum { DSTAR_VOICE_BAD = -1, DSTAR_VOICE_SILENCE, DSTAR_VOICE_OK };
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+index 11242ac..076f2bc 100644
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -514,7 +514,7 @@ static void tx_data(dstar_radio_t *r)
+ #endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	// Snapshot before audio starts: changing the menu takes effect on the next PTT.
+-	STORE(r->tx_eq_mode, dstar_tx_eq_mode(settings.dstar_tx_eq));
++	STORE(r->tx_eq_mode, dstar_tx_eq_from_stored(settings.dstar_tx_eq));
+ #endif
+ 	dstar_tx_data_t *data = &r->engine.tx_data;
+ 	dstar_message_read(data->message);
+diff --git a/core/dstar/tx_eq.h b/core/dstar/tx_eq.h
+index 3fae6c4..8c2d014 100644
+--- a/core/dstar/tx_eq.h
++++ b/core/dstar/tx_eq.h
+@@ -1,15 +1,18 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 lyra XE1POC
++// D-STAR TX audio adapted from Jeff Gustafson (jeffgus), b50da3a8.
+ // Optional microphone tone shaping before D-STAR's existing gain limiter and encoder.
+ #ifndef DSTAR_TX_EQ_H
+ #define DSTAR_TX_EQ_H
+ 
+ #include <stdint.h>
+ 
+-enum { DSTAR_TX_EQ_NORMAL, DSTAR_TX_EQ_LOW_CUT, DSTAR_TX_EQ_BRIGHT, DSTAR_TX_EQ_COUNT };
++enum { DSTAR_TX_EQ_NORMAL, DSTAR_TX_EQ_LOW_CUT, DSTAR_TX_EQ_BRIGHT, DSTAR_TX_EQ_TREBLE, DSTAR_TX_EQ_COUNT };
+ 
+ typedef struct {
+ 	int32_t low_q8;
++	int32_t hp_q8;		// Treble's high-pass: its low-passed input
++	int32_t hf1_q8, hf2_q8;	// Treble's top lift: the high-pass's last two outputs
+ 	uint8_t mode;
+ } dstar_tx_eq_t;
+ 
+@@ -18,30 +21,62 @@ static inline uint8_t dstar_tx_eq_mode(uint8_t mode)
+ 	return mode < DSTAR_TX_EQ_COUNT ? mode : DSTAR_TX_EQ_NORMAL;
+ }
+ 
++// Saved zero (including legacy Normal) selects Treble. Low cut and Bright keep
++// their IDs. Selecting Normal explicitly now stores 3. Invalid bytes fall back to Normal.
++static inline uint8_t dstar_tx_eq_from_stored(uint8_t stored)
++{
++	return stored == 0u ? DSTAR_TX_EQ_TREBLE : stored == DSTAR_TX_EQ_TREBLE ? DSTAR_TX_EQ_NORMAL :
++		dstar_tx_eq_mode(stored);
++}
++
++static inline uint8_t dstar_tx_eq_to_stored(uint8_t mode)
++{
++	return mode == DSTAR_TX_EQ_TREBLE ? 0u : mode == DSTAR_TX_EQ_NORMAL ? (uint8_t)DSTAR_TX_EQ_TREBLE : mode;
++}
++
+ static inline void dstar_tx_eq_reset(dstar_tx_eq_t *eq, uint8_t mode)
+ {
+ 	eq->low_q8 = 0;
++	eq->hp_q8 = 0;
++	eq->hf1_q8 = 0;
++	eq->hf2_q8 = 0;
+ 	eq->mode = dstar_tx_eq_mode(mode);
+ }
+ 
+-// A first-order low shelf at 578 Hz on 8 kHz PCM: DC gain 1/2 or 1/4, high-band gain 1.
++// A first-order low shelf at 578 Hz on 8 kHz PCM: DC gain 1/2 or 1/4, high-band gain 1. Treble moves the shelf up
++// (coefficient 6/16 for 3/16, DC 1/4): about +5.5 dB at 2.5-3.5 kHz over 750 Hz, for a microphone path measured
++// 4-7 dB short above 2 kHz (pink noise off air against an Icom, 2026-12-12). Treble also takes a first-order
++// high-pass at about 160 Hz (-3.4 dB at 150 Hz, -1.4 dB at 250 Hz): the next off-air take still had about 4 dB more
++// below 300 Hz than the Icom, heard as a little muffle. Then a top lift, x + 3/32 of its second difference: +2.2 dB
++// at 3 kHz and +2.9 dB at 3.5 kHz, under 0.4 dB below 2 kHz, for the 2-4 dB the take after that still lacked at 3-4 kHz.
+ // Normal copies exactly. Other modes reserve a factor of two of headroom here; the caller
+ // restores it in the requested gain BEFORE peak limiting, never by clipping filtered PCM.
+ static inline void dstar_tx_eq_process(dstar_tx_eq_t *eq, const int16_t *in, int16_t *out, unsigned count)
+ {
+-	unsigned cut = eq->mode == DSTAR_TX_EQ_BRIGHT ? 3u : 2u;
++	unsigned cut = eq->mode == DSTAR_TX_EQ_LOW_CUT ? 2u : 3u;
++	int32_t step = eq->mode == DSTAR_TX_EQ_TREBLE ? 6 : 3;
+ 	for (unsigned i = 0; i < count; i++) {
+ 		if (eq->mode == DSTAR_TX_EQ_NORMAL) {
+ 			out[i] = in[i];
+ 			continue;
+ 		}
+ 		int32_t x = (int32_t)in[i] * 256;
+-		int32_t delta = (x - eq->low_q8) * 3 / 16;
++		if (eq->mode == DSTAR_TX_EQ_TREBLE) {
++			eq->hp_q8 += (x - eq->hp_q8) / 8;
++			x -= eq->hp_q8;		// at most twice full scale, on a step
++			int32_t lift = (x - 2 * eq->hf1_q8 + eq->hf2_q8) / 32 * 3;
++			eq->hf2_q8 = eq->hf1_q8;
++			eq->hf1_q8 = x;
++			x += lift;		// at most 2.75 times full scale
++		}
++		int32_t delta = (x - eq->low_q8) * step / 16;
+ 		int32_t low = eq->low_q8 + delta;
+ 		eq->low_q8 = low + delta;
+ 		// The state is a convex average of input samples. The numerator is bounded by
+-		// 7 * 32768 * 256, so both int32 arithmetic and the halved int16 output are safe.
+-		out[i] = (int16_t)((4 * x - (int32_t)cut * low) / 2048);
++		// 7 * 32768 * 256 (2.75 times that after Treble's high-pass and lift, under 2^31): int32 is safe, and
++		// the halved output is saturated for their overshoot.
++		int32_t y = (4 * x - (int32_t)cut * low) / 2048;
++		out[i] = (int16_t)(y > INT16_MAX ? INT16_MAX : y < INT16_MIN ? INT16_MIN : y);
+ 	}
+ }
+ 
+diff --git a/core/mbe/mbe_est.c b/core/mbe/mbe_est.c
+index 251c66d..488e904 100644
+--- a/core/mbe/mbe_est.c
++++ b/core/mbe/mbe_est.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// D-STAR TX audio adapted from Jeff Gustafson (jeffgus), b50da3a8.
+ // The MBE core's parameter estimator (mbe_est.h), in integers.
+ //
+ // A frame: the input is high-passed (a DC blocker) and joins the last 61 samples under a 221-sample Hamming window,
+@@ -43,6 +44,7 @@ typedef uint32_t __attribute__((may_alias)) u32a;
+ // voicing thresholds, Q15 (see band_threshold)
+ #define TH_SCALE	19661			// 0.6 of what noise would leave unexplained
+ #define TH_TILT		9830			// less 0.3 of that at the top band
++#define TH_SCALE_HI	42598			// 1.3: a frame at least mbe_est_state_t.confident periodic (clear voiced speech)
+ #define TH_KEEP		8192			// a band voiced in the last frame gets a quarter more
+ #define W_NOISE_BINS	207749			// 3.17 bins, Q16: the bins of noise one fitted sinusoid explains
+ 
+@@ -302,14 +304,14 @@ int mbe_est_mismatch(const int32_t *buf, uint32_t w0)
+ // What a band must leave unexplained less of to be voiced, Q15. Noise alone leaves 1 - 3.17 / (bins per harmonic)
+ // unexplained (one fitted sinusoid always explains about 3.17 bins of it), so the threshold is a share of that: less
+ // toward the top bands, where speech is less regular, and more for a band that was voiced in the last frame
+-static int32_t band_threshold(uint32_t c1, int k, int K, int was)
++static int32_t band_threshold(uint32_t c1, int k, int K, int was, int32_t scale)
+ {
+ 	int32_t noise = 32768 - (int32_t)(((uint32_t)W_NOISE_BINS << 13) / ((c1 >> 2) | 1u));
+ 	int32_t th;
+ 
+ 	if (noise < 0)
+ 		noise = 0;
+-	th = (noise * TH_SCALE) >> 15;
++	th = (noise * scale) >> 15;
+ 	th -= (((th * TH_TILT) >> 15) * k) / (K > 1 ? K - 1 : 1);
+ 	if (was)
+ 		th += (th * TH_KEEP) >> 15;
+@@ -323,6 +325,9 @@ void mbe_est_params(mbe_est_state_t *s, const int32_t *buf, const mbe_est_t *e,
+ 	uint16_t voiced = 0;
+ 	int L = p->L, l = 1;
+ 	int32_t ex = (int32_t)e->exp * 2048;
++	// A clearly periodic frame is voiced speech: its upper bands, where speech is less regular, are let through as
++	// voiced more readily. Noise and pauses never reach the score, so they keep the threshold they had
++	int32_t scale = s->confident && e->periodic >= s->confident ? TH_SCALE_HI : TH_SCALE;
+ 
+ 	for (int k = 0; k < K; k++) {
+ 		int last = k == K - 1 ? L : (k + 1) * per, v;
+@@ -350,7 +355,7 @@ void mbe_est_params(mbe_est_state_t *s, const int32_t *buf, const mbe_est_t *e,
+ 			se >>= 1;
+ 			sr >>= 1;
+ 		}
+-		v = se && e->period4 && (int32_t)((sr << 15) / se) < band_threshold(c1, k, K, (s->vprev >> k) & 1);
++		v = se && e->period4 && (int32_t)((sr << 15) / se) < band_threshold(c1, k, K, (s->vprev >> k) & 1, scale);
+ 		if (v)
+ 			voiced |= (uint16_t)(1u << k);
+ 		for (int i = l; i <= last; i++) {
+diff --git a/core/mbe/mbe_est.h b/core/mbe/mbe_est.h
+index 55c40c5..43efe41 100644
+--- a/core/mbe/mbe_est.h
++++ b/core/mbe/mbe_est.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// D-STAR TX audio adapted from Jeff Gustafson (jeffgus), b50da3a8.
+ // The MBE core's parameter estimator: 20 ms of speech in, what a codec front end quantizes out. It finds the pitch,
+ // and for a pitch the front end settles on (its own code's value) the voicing of each band and every harmonic's
+ // amplitude. The model is TIA-102.BABA's (a windowed spectrum fitted harmonic by harmonic with the window's own
+@@ -23,7 +24,8 @@ typedef struct mbe_est_state {
+ 	int16_t hp_x;			// and input
+ 	uint16_t vprev;			// the last frame's voiced bands (bit k: band k)
+ 	int16_t period4;		// the last frame's pitch period, quarter samples; 0: none
+-	int16_t pad;
++	int16_t confident;		// 0, or a periodic score (mbe_est_t.periodic): frames at least this periodic get the
++					// higher voicing threshold (TH_SCALE_HI). The caller sets it, per frame if it likes; D-STAR does
+ } mbe_est_state_t;
+ 
+ // what mbe_est_frame found; the spectrum it belongs to is in the scratch until that is used for something else
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index 4f261c5..3da82eb 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -274,7 +274,7 @@ typedef struct {
+ 	uint8_t rs_fm_mdc_when;	// default FM MDC-1200 PTT timing, zero when off
+ 	uint8_t dstar_dprs;	// opt-in position on D-STAR PTT
+ 	int8_t p25_tx_offset_steps;	// signed 50 Hz steps, zero on older settings
+-	uint8_t dstar_tx_eq;	// DSTAR_TX_EQ_*; was zero-filled reserved_fm_mdc (Normal)
++	uint8_t dstar_tx_eq;	// 0 Treble, 1 Low cut, 2 Bright, 3 Normal (dstar/tx_eq.h)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 147b482..6fa70af 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4697,6 +4697,11 @@ msgctxt "SET_VALUE_DSTAR_TONE_BRIGHT"
+ msgid "Bright"
+ msgstr "Claro"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_DSTAR_TONE_TREBLE"
++msgid "Treble"
++msgstr "Agudos"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+ msgid "Reply window"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index eb78709..80595e4 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4697,6 +4697,11 @@ msgctxt "SET_VALUE_DSTAR_TONE_BRIGHT"
+ msgid "Bright"
+ msgstr "Clair"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_DSTAR_TONE_TREBLE"
++msgid "Treble"
++msgstr "Aigus"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+ msgid "Reply window"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index c0e418c..6553efd 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4697,6 +4697,11 @@ msgctxt "SET_VALUE_DSTAR_TONE_BRIGHT"
+ msgid "Bright"
+ msgstr "Brillante"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_DSTAR_TONE_TREBLE"
++msgid "Treble"
++msgstr "Acuti"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+ msgid "Reply window"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 23f712f..9259112 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4699,6 +4699,11 @@ msgctxt "SET_VALUE_DSTAR_TONE_BRIGHT"
+ msgid "Bright"
+ msgstr "明亮"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_DSTAR_TONE_TREBLE"
++msgid "Treble"
++msgstr "高音"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+ msgid "Reply window"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 3b29c9e..c56b700 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8991,9 +8991,11 @@ static const set_item_t s_display[] = {
+ 	ACTION(TRN(SET_LABEL_LANGUAGE, "Language"), "idioma langue sprache lingua taal jezyk", SA_LANGUAGE),
+ };
+ #if CONFIG_DSTAR_TX_EQ
+-static const int16_t v_dstar_tx_eq[] = { DSTAR_TX_EQ_NORMAL, DSTAR_TX_EQ_LOW_CUT, DSTAR_TX_EQ_BRIGHT };
++static const int16_t v_dstar_tx_eq[] = { DSTAR_TX_EQ_NORMAL, DSTAR_TX_EQ_LOW_CUT, DSTAR_TX_EQ_BRIGHT,
++	DSTAR_TX_EQ_TREBLE };
+ static const tr_id_t n_dstar_tx_eq[] = { TRN(SET_VALUE_DSTAR_TONE_NORMAL, "Normal"),
+-	TRN(SET_VALUE_DSTAR_TONE_LOW_CUT, "Low cut"), TRN(SET_VALUE_DSTAR_TONE_BRIGHT, "Bright") };
++	TRN(SET_VALUE_DSTAR_TONE_LOW_CUT, "Low cut"), TRN(SET_VALUE_DSTAR_TONE_BRIGHT, "Bright"),
++	TRN(SET_VALUE_DSTAR_TONE_TREBLE, "Treble") };
+ #endif
+ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_REPLY_WINDOW, "Reply window"), NULL, UI_SET_REPLY_S, 0, 30, 1, " s"),
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 282daa1..02bf4c9 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -265,7 +265,7 @@ int32_t ui_svc_setting_get(uint8_t id)
+ #if CONFIG_DSTAR_TX_EQ
+ 	case UI_SET_DSTAR_TX_EQ:
+ 		settings_read(&st);
+-		return dstar_tx_eq_mode(st.dstar_tx_eq);
++		return dstar_tx_eq_from_stored(st.dstar_tx_eq);
+ #endif
+ #if CONFIG_DIGITAL_RX_TRIM
+ 	case UI_SET_DIGITAL_RX_TRIM:
+@@ -689,7 +689,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		if (value < 0 || value >= DSTAR_TX_EQ_COUNT)
+ 			return false;
+ 		st = settings_begin();
+-		st->dstar_tx_eq = (uint8_t)value;
++		st->dstar_tx_eq = dstar_tx_eq_to_stored((uint8_t)value);
+ 		settings_end(hal_millis());
+ 		return true;
+ #endif
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 38435ea..8e8d6a0 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -406,23 +406,15 @@ Without `CONFIG_DMR` and without the hook the row is dimmed.
+ 
+ #### D-STAR transmit tone (CONFIG_DSTAR_TX_EQ)
+ 
+-Settings > Talk & listen > D-STAR TX tone adds optional microphone equalization before the software D-STAR
+-encoder. Normal is the default and keeps the existing PCM, gain, peak limiting and encoder compensation unchanged.
+-Low cut reduces the low-frequency shelf by 6 dB; Bright reduces it by 12 dB. Both shelves turn near 578 Hz on
+-the 8 kHz stream and approach unity gain at high frequencies. These are tonal choices to compare with the
+-receiving station, not a change to GMSK deviation or to the receiver's audio.
+-
+-`core/dstar/tx_eq.h` uses a first-order trapezoidal low-pass state in Q8 with coefficient 3/16 and subtracts
+-one-half or three-quarters of that low band. Filtered PCM is temporarily halved to accommodate full-scale
+-transients without clipping; the existing requested mic gain is doubled before its block peak limiter.
+-The filter borrows the silent speaker buffer. There is no extra PCM block or floating-point work.
+-
+-The saved byte `dstar_tx_eq` is validated and copied before the PCM stream starts. The audio task resets its
+-filter at each transmission generation, then carries its state across blocks. A menu change applies at the next
+-PTT. DMR and other modes, D-STAR receive, RF timing and the default encoder's spectral compensation are unchanged.
+-`dstarTxEqTest` checks frequency response, block continuity and full-scale transient headroom; `radioCoreTestDstar`
+-checks the setting through encoded frames, call reset and the current-PTT snapshot. Listening tests against other
+-receivers are still needed to choose a preferred tone.
++Settings > Talk & listen > D-STAR TX tone selects the microphone filter for the next transmission.
++Treble uses a high-pass near 160 Hz, a second-difference lift and a low shelf at 8 kHz. Normal bypasses
++the filter. Low cut and Bright retain their existing responses. Stored values are 0 for Treble, 1 for
++Low cut, 2 for Bright and 3 for Normal. Older zero values also select Treble. Filter history resets on PTT.
++
++The D-STAR path applies the board preamp and manual gain before block peak limiting. The encoder tracks
++the background level. Only periodic speech (score at least -1200) at least 6.75 dB above this floor
++uses the higher voicing threshold. Other codecs leave the estimator override at zero. The implementation
++adapts Jeff Gustafson's TX audio changes in jeffgus/DM32-nxdn-p25 at b50da3a8.
+ 
+ ### 3.7 DTMF transmit (CONFIG_DTMF)
+ 
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index bb491e3..72cde26 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -88,7 +88,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Mic gain | 0 to 10 | 5 | Microphone level, 2 dB a step. 5 is the radio's normal level. Sets DMR and D-STAR transmit audio, and FM on radios that set the level in their microphone path ([Radio reference](23-radios.md)). In DMR and D-STAR, positive software gain is limited by each block's peak. On radios with software mic gain, D-STAR keeps the manual level even while DMR uses AGC | Works (DMR); D-STAR checked in simulation; FM not checked on air |
+ | Mic AGC | On, Off | Off | Evens out your level on DMR. While it is on, DMR uses the board's base level and the vocoder controls gain. Dimmed on radios whose voice codec can't do it | Needs an on-air check (DMR) |
+ | Mic noise reduction | On, Off | On | Reduces steady background noise (fans, engines, wind) in what you send on DMR, also between words. Turn it off if a steady sound you want heard is cut. Dimmed on radios whose voice codec can't do it | Needs an on-air check (DMR) |
+-| D-STAR TX tone | Normal, Low cut, Bright | Normal | Changes the tone of your transmitted D-STAR voice. Low cut reduces bass; Bright reduces it further for clearer presence. Normal keeps the original sound. Compare with the receiving station and choose your preferred setting; Mic gain still controls level. Saved across restart and applied at the next PTT. Available when D-STAR TX EQ is built in | Checked in simulation; comparison with physical receivers pending |
++| D-STAR TX tone | Normal, Low cut, Bright, Treble | Treble | Treble trims deep bass and lifts high frequencies. Normal bypasses the tone filter. Mic gain still sets the voice level. A previous Normal setting starts on Treble after the update. Select Normal again to keep it. Changes apply on the next PTT. | Host tested, on-air check pending |
+ | Monitor by default | On, Off | Off | Digital monitor (DMR: every talkgroup, promiscuous) goes on each time you select a DMR channel, and applies at digital stops during a zone scan, even when starting on FM. Changing the setting during a zone scan takes effect immediately. **Back** on Home turns it off until the next channel | Works |
+ | Show talker alias | On, Off | On | Show received talker aliases (names) under the caller's ID | Works |
+ | Dual watch talk back | On, Off | Off | Off: a call on the other channel never moves **PTT**. On: when a call ends on the other channel, that channel becomes the selected one for 10 s (restarting with each reply and call there), so **PTT** answers there ([Dual watch](12-scan.md#talk-back)) | Works |
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 654fdb1..50d8b7b 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -453,8 +453,9 @@ TESTS += dstarLateHeaderTest dstarTxEqTest
+ dstarLateHeaderTest: dstarLateHeaderTest.c $(CORE)/dstar/dv_stream.c $(CORE)/dstar/dv_frame.c
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ $^
+ 
+-dstarTxEqTest: dstarTxEqTest.c $(CORE)/dstar/tx_eq.h $(CORE)/radio/mic_gain_pcm.h
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ dstarTxEqTest.c -lm
++dstarTxEqTest: dstarTxEqTest.c $(CORE)/dstar/tx_eq.h $(CORE)/radio/mic_gain_pcm.h $(CORE)/dstar/ambe2400.c \
++		$(CORE)/dstar/ambe2400.h $(MBE) $(wildcard $(CORE)/mbe/*.h)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ dstarTxEqTest.c $(CORE)/dstar/ambe2400.c $(MBE) -lm
+ 
+ RCDSTAR := $(sort $(RCP25) $(wildcard $(CORE)/dstar/*.c) $(CORE)/aprs/aprs_fmt.c $(CORE)/ui/ui_svc_dstar.c)
+ radioCoreTestDstar: $(RCDSTAR) $(wildcard $(CORE)/dstar/*.h) $(wildcard $(CORE)/radio/*.h)
+diff --git a/tests/host/dstarTxEqTest.c b/tests/host/dstarTxEqTest.c
+index 6f08ac6..8882c1b 100644
+--- a/tests/host/dstarTxEqTest.c
++++ b/tests/host/dstarTxEqTest.c
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 lyra XE1POC
+-// Tone response, continuity and transient headroom before the microphone limiter.
++// Tone response, continuity and transient headroom before the microphone limiter; the encoder's voicing gate.
+ #include <math.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include "dstar/tx_eq.h"
+ #include "radio/mic_gain_pcm.h"
++#include "dstar/ambe2400.h"
+ 
+ static unsigned checks, failures;
+ #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %u: %s\n", __LINE__, #c); } } while (0)
+@@ -13,6 +14,13 @@ static unsigned checks, failures;
+ 
+ static void test_normal_and_reset(void)
+ {
++	CHECK(dstar_tx_eq_from_stored(0) == DSTAR_TX_EQ_TREBLE);
++	CHECK(dstar_tx_eq_from_stored(1) == DSTAR_TX_EQ_LOW_CUT);
++	CHECK(dstar_tx_eq_from_stored(2) == DSTAR_TX_EQ_BRIGHT);
++	CHECK(dstar_tx_eq_from_stored(3) == DSTAR_TX_EQ_NORMAL);
++	CHECK(dstar_tx_eq_from_stored(255) == DSTAR_TX_EQ_NORMAL);
++	for (uint8_t i = 0; i < DSTAR_TX_EQ_COUNT; i++)
++		CHECK(dstar_tx_eq_from_stored(dstar_tx_eq_to_stored(i)) == i);
+ 	int16_t in[BLOCK], out[BLOCK], first[BLOCK], split[BLOCK];
+ 	for (unsigned i = 0; i < BLOCK; i++)
+ 		in[i] = (int16_t)(i * 397u - 31760u);
+@@ -69,9 +77,10 @@ static void test_response(void)
+ {
+ 	// Independent transfer-function values, calculated at 8 kHz with Python's complex arithmetic.
+ 	static const unsigned hz[] = { 100, 300, 600, 1500, 3000 };
+-	static const double expected[2][5] = {
++	static const double expected[3][5] = {
+ 		{ .520700, .637338, .799889, .959204, .996599 },
+ 		{ .298178, .507690, .741471, .948731, .995747 },
++		{ .122136, .252792, .386780, .681065, 1.131293 },
+ 	};
+ 	for (unsigned mode = DSTAR_TX_EQ_LOW_CUT; mode < DSTAR_TX_EQ_COUNT; mode++)
+ 		for (unsigned f = 0; f < sizeof hz / sizeof hz[0]; f++) {
+@@ -96,12 +105,18 @@ static void test_headroom(void)
+ 					block < 4 ? (i & 1 ? INT16_MIN : INT16_MAX) : (int16_t)(rng >> 16);
+ 			}
+ 			dstar_tx_eq_process(&eq, in, out, BLOCK);
+-			CHECK(eq.low_q8 >= -8388608 && eq.low_q8 <= 8388352);
+-			uint16_t requested = dstar_tx_eq_compensate_gain((uint16_t)(2u * mic_gain_step_q8(10)));
++			if (mode == DSTAR_TX_EQ_TREBLE) {
++				CHECK(eq.low_q8 >= -11 * 32768 * 64 && eq.low_q8 <= 11 * 32768 * 64);
++			} else {
++				CHECK(eq.low_q8 >= -8388608 && eq.low_q8 <= 8388352);
++			}
++			uint16_t requested = dstar_tx_eq_compensate_gain((uint16_t)(32u * mic_gain_step_q8(10)));
+ 			uint16_t gain = mic_gain_limit_q8(out, BLOCK, requested);
+ 			limited |= gain < requested;
+ 			for (unsigned i = 0; i < BLOCK; i++) {
+-				CHECK(out[i] >= -28672 && out[i] <= 28672);
++				if (mode != DSTAR_TX_EQ_TREBLE) {
++					CHECK(out[i] >= -28672 && out[i] <= 28672);
++				}
+ 				int32_t y = (int32_t)out[i] * gain / 256;
+ 				CHECK(y >= INT16_MIN && y <= INT16_MAX);
+ 			}
+@@ -113,11 +128,72 @@ static void test_headroom(void)
+ 	CHECK(limited);
+ }
+ 
++// A hum (three steady tones) is periodic enough for the periodic score alone, so the encoder's looser upper-band
++// voicing waits for a frame well above the background it tracks
++static void hum(int16_t pcm[BLOCK], unsigned frame, double amplitude)
++{
++	for (unsigned i = 0; i < BLOCK; i++) {
++		double t = (frame * BLOCK + i) / 8000.0;
++		pcm[i] = (int16_t)lround(amplitude * (sin(2 * M_PI * 300 * t) + .8 * sin(2 * M_PI * 460 * t) +
++			.5 * sin(2 * M_PI * 690 * t)) / 2.3);
++	}
++}
++
++// A voice-like pulse train at 125 Hz: every harmonic up to 4 kHz
++static void voice(int16_t pcm[BLOCK], unsigned frame, double amplitude)
++{
++	for (unsigned i = 0; i < BLOCK; i++) {
++		unsigned n = (frame * BLOCK + i) % 64u;
++		pcm[i] = (int16_t)lround(amplitude * exp(-(double)n / 6) * cos(2 * M_PI * n / 16));
++	}
++}
++
++static void test_voicing_gate(void)
++{
++	static dstar_ambe_t c;
++	int16_t pcm[BLOCK];
++	uint8_t bits[DSTAR_AMBE_BITS];
++	dstar_ambe_reset(&c);
++	CHECK(c.floor == INT16_MAX && c.estimate.confident == 0);
++	unsigned frame = 0, open = 0;
++	for (unsigned i = 0; i < 100; i++, frame++) {
++		hum(pcm, frame, 1000);
++		dstar_ambe_encode(&c, pcm, bits);
++		open += c.estimate.confident != 0;
++	}
++	CHECK(open == 0);			// a steady background never opens it
++	int16_t floor = c.floor;
++	open = 0;
++	for (unsigned i = 0; i < 25; i++, frame++) {
++		voice(pcm, frame, 12000);
++		dstar_ambe_encode(&c, pcm, bits);
++		open += c.estimate.confident != 0;
++	}
++	CHECK(open == 25);			// speech well above it does, every frame
++	CHECK(c.floor > floor && c.floor < floor + 10);	// and lifts the floor only slowly
++	open = 0;
++	unsigned late = 0;
++	for (unsigned i = 0; i < 400; i++, frame++) {
++		hum(pcm, frame, 4000);	// the background 12 dB louder: open at first, closed once the floor follows
++		dstar_ambe_encode(&c, pcm, bits);
++		open += c.estimate.confident != 0;
++		late += i >= 300 && c.estimate.confident != 0;
++	}
++	CHECK(open > 0 && late == 0);
++	for (unsigned i = 0; i < BLOCK; i++)
++		pcm[i] = 0;
++	dstar_ambe_encode(&c, pcm, bits);	// silence: the floor drops at once
++	CHECK(c.floor == 0 && c.estimate.confident == 0);
++	dstar_ambe_reset(&c);
++	CHECK(c.floor == INT16_MAX);
++}
++
+ int main(void)
+ {
+ 	test_normal_and_reset();
+ 	test_response();
+ 	test_headroom();
++	test_voicing_gate();
+ 	printf("dstarTxEqTest: %u checks, %s\n", checks, failures ? "FAILED" : "PASSED");
+ 	return failures != 0;
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 610a5af..f2f2626 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13316,7 +13316,7 @@ static void test_dstar_memory(void)
+ 			ui_svc_apply(UI_SET_MIC_AGC, 1);
+ 			CHECK(radio_mic_gain() == MIC_GAIN_UNITY && (ambeVoiceEncodeOptions() & VOCODER_OPT_AGC) != 0);
+ 		} else {
+-			// DM-32UV's preamp raises quiet PCM even at the center mic setting.
++			// A 6 dB reference preamp raises quiet PCM at the center mic setting.
+ 			fake_radio.dstar_mic_preamp_q8 = 512u;
+ 			radio_set_mic_gain(MIC_GAIN_UNITY);
+ 		}
+@@ -13340,10 +13340,10 @@ static void test_dstar_memory(void)
+ #if CONFIG_DSTAR_TX_EQ
+ 	// Tone selection reaches the actual encoder, remains fixed for one PTT, and resets each call.
+ 	uint8_t tones[] = { DSTAR_TX_EQ_NORMAL, DSTAR_TX_EQ_LOW_CUT, DSTAR_TX_EQ_BRIGHT,
+-		DSTAR_TX_EQ_BRIGHT, DSTAR_TX_EQ_NORMAL, 255 };
++		DSTAR_TX_EQ_BRIGHT, DSTAR_TX_EQ_NORMAL, 255, DSTAR_TX_EQ_TREBLE, DSTAR_TX_EQ_TREBLE };
+ 	uint64_t tone_energy[sizeof tones];
+ 	uint32_t tone_hash[sizeof tones];
+-	CHECK(ui_svc_setting_get(UI_SET_DSTAR_TX_EQ) == DSTAR_TX_EQ_NORMAL);
++	CHECK(ui_svc_setting_get(UI_SET_DSTAR_TX_EQ) == DSTAR_TX_EQ_TREBLE);	// the default (tx_eq.h)
+ 	CHECK(!ui_svc_setting_set(UI_SET_DSTAR_TX_EQ, -1));
+ 	CHECK(!ui_svc_setting_set(UI_SET_DSTAR_TX_EQ, DSTAR_TX_EQ_COUNT));
+ 	radio_set_mic_gain(MIC_GAIN_UNITY);
+@@ -13375,6 +13375,8 @@ static void test_dstar_memory(void)
+ 	CHECK(tone_hash[0] != tone_hash[1] && tone_hash[1] != tone_hash[2]);
+ 	CHECK(tone_hash[2] == tone_hash[3]);
+ 	CHECK(tone_hash[0] == tone_hash[4] && tone_hash[0] == tone_hash[5]);
++	CHECK(tone_energy[6] > 0 && tone_hash[6] != tone_hash[0] && tone_hash[6] != tone_hash[2]);
++	CHECK(tone_hash[6] == tone_hash[7]);
+ 	CHECK(ui_svc_setting_set(UI_SET_DSTAR_TX_EQ, DSTAR_TX_EQ_NORMAL));
+ 	radio_set_mic_gain(saved_gain);
+ #endif
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 6fb874d..9c54d1c 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -91,6 +91,9 @@
+ #include "stubentry/stub_entry.h"
+ #include "ui/ui_svc_aprs.h"
+ #include "ui/ui_svc_dstar.h"
++#if CONFIG_DSTAR_TX_EQ
++#include "dstar/tx_eq.h"
++#endif
+ #if CONFIG_DSTAR
+ #include "aprs/aprs_fmt.h"
+ #endif
+@@ -3159,7 +3162,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_NOISE_REDUCTION, 1);
+ 	ui_svc_setting_set(UI_SET_MIC_AGC, 0);
+ #if CONFIG_DSTAR_TX_EQ
+-	ui_svc_setting_set(UI_SET_DSTAR_TX_EQ, 0);
++	ui_svc_setting_set(UI_SET_DSTAR_TX_EQ, dstar_tx_eq_from_stored(0));
+ #endif
+ 	ui_svc_setting_set(UI_SET_UPDOWN_HOME, 0);
+ 	ui_svc_setting_set(UI_SET_VFO_STEP, 0);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 3a37209..1ef2c1c 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -993,10 +993,11 @@ static const flow_t flows[] = {
+ 	{ "S mic AGC on", "", "ok 7 3 down down down down down ok", "set71=1 shows=AGC", 9, false },
+ 	{ "S mic gain while AGC is on", "ok 7 3 down down down down down ok", "up ok", "toast=Mic_AGC_sets set13=5", 2, false },
+ #if CONFIG_DSTAR_TX_EQ
+-	{ "S D-STAR tone defaults to Normal", "", "ok 7 3 up", "focus=D-STAR_TX_tone shows=Normal", 4, false },
+-	{ "S D-STAR tone low cut", "ok 7 3 up", "ok", "focus=D-STAR_TX_tone shows=Low_cut", 1, false },
+-	{ "S D-STAR tone bright", "ok 7 3 up ok", "ok", "focus=D-STAR_TX_tone shows=Bright", 1, false },
+-	{ "S D-STAR tone returns to Normal", "ok 7 3 up ok ok", "ok", "focus=D-STAR_TX_tone shows=Normal", 1, false },
++	{ "S D-STAR tone defaults to Treble", "", "ok 7 3 up", "focus=D-STAR_TX_tone shows=Treble", 4, false },
++	{ "S D-STAR tone normal", "ok 7 3 up", "ok", "focus=D-STAR_TX_tone shows=Normal", 1, false },
++	{ "S D-STAR tone low cut", "ok 7 3 up ok", "ok", "focus=D-STAR_TX_tone shows=Low_cut", 1, false },
++	{ "S D-STAR tone bright", "ok 7 3 up ok ok", "ok", "focus=D-STAR_TX_tone shows=Bright", 1, false },
++	{ "S D-STAR tone returns to Treble", "ok 7 3 up ok ok ok", "ok", "focus=D-STAR_TX_tone shows=Treble", 1, false },
+ #endif
+ 	{ "S message tone", "", "msg:9991234,Hi", "beep=2", 0, false },
+ 	// The own DMR ID (Settings > My radio, set76, the codeplug's): digits type it, OK saves, BACK takes the last digit
