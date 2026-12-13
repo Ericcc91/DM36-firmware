@@ -150,3 +150,11 @@ The host simulator exercises invalid control CRCs, an unlisted talkgroup, a miss
 ### Entering a missing grant channel
 
 Open **Tools → Frequency Scan** while AUTO is receiving a control channel, then select **Missing channel**. In **Map channel**, press OK, enter the voice frequency in MHz and press OK again. The radio stores up to eight receive mappings per control frequency, keyed by protocol and by the complete grant channel number. Selecting the same control frequency in the VFO or a saved AUTO memory uses the same entries. Existing programmed plans and broadcast identifiers still work. P25 overrides are for Phase 1 FDMA. An advertised TDMA grant remains unsupported.
+
+### DM36 con dmrtc
+
+Si una red convierte el TG 314946 en 215695, activa **Marcación ETSI de grupos (DM36)** en la sección Radio del sistema Tier III del editor compatible. Conserva el TG decimal en el contacto y en la lista RX. La opción se guarda en el bit `0x2000` de opciones de ese sistema. Los codeplugs anteriores mantienen los IDs directos.
+
+Mantén la pareja RX y TX del abonado en la tabla de cada LCN. Con el aprendizaje activo, si el sitio anuncia exactamente esa pareja al revés, el radio mantiene la dirección programada. Una pareja nueva se sigue aprendiendo.
+
+En FM, el audio se silencia después de cuatro lecturas consecutivas sin el tono configurado. Falta comprobar la respuesta del detector de la radio ante los cierres PL y DCS en repetidores reales.

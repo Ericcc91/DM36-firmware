@@ -1,0 +1,142 @@
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index 4daaa88..affe658 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -784,5 +784,12 @@ The raw readings remain available to diagnostics. Verify the opening and return
+ 
+ Receive sequences, in the radio's own order. CTCSS: 0x07 = the tone word, 0x07 = 0x21CE, 0x52, then 0x51. DCS: 0x07 =
+-0x0AD7 first, the two 0x08 halves, then 0x51. Off: 0x07 = 0x0470, 0x07 = 0x21CE, 0x51 = 0.
++0x0AD7 followed by 0x2AD7 for the 134.4 Hz turn-off tone, the two 0x08 halves, then 0x51. With detection disabled,
++0x07 receives 0x0470 and 0x21CE, and 0x51 receives zero.
++
++For DCS the driver also checks the secondary detector in 0x60 (FD6818 programming guide, sub-audio settings).
++After bits 11:10 confirm the expected polarity with bit 1 clear, a sustained 134.4 Hz indication on bit 1 can
++close the gate even if 0x0C still reports a code. Retuning or losing the code resets this check. A secondary
++detector that never confirms the code leaves normal tone gating in place. Test both polarities against a
++repeater on each RF revision. This does not measure CTCSS phase.
+ 
+ The C7000 does the FM modulation (two-point, `modem-hrc7000.md`) and makes the TX sub-audio. Receive tones come from
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index 76639dc..1eabc7d 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -134,4 +134,5 @@ void fd6818_attach_variant(fd6818_t *dev, rfbus_t *bus, const fd6818_variant_t *
+ 	dev->r24 = 0;
+ 	dev->r24_held = false;
++	dev->dcs_tail_armed = false;
+ #if CONFIG_AM_RX
+ 	dev->am = false;
+@@ -365,4 +366,5 @@ void fd6818_set_tx_ctcss(fd6818_t *dev, uint16_t hz_x10)
+ void fd6818_set_rx_tone(fd6818_t *dev, fd6818_tone_t type, uint16_t value)
+ {
++	dev->dcs_tail_armed = false;
+ 	switch (type) {
+ 	case FD6818_TONE_CTCSS:
+@@ -376,4 +378,5 @@ void fd6818_set_rx_tone(fd6818_t *dev, fd6818_tone_t type, uint16_t value)
+ 		uint32_t word = subaudio_dcs_word(value);
+ 		fd6818_write(dev, FD6818_REG_CTCSS_FREQ, DCS_RATE_WORD);	// the rate first
++		fd6818_write(dev, FD6818_REG_CTCSS_FREQ, CTCSS_WORD_ALT | DCS_RATE_WORD);	// 134.4 Hz turn-off
+ 		fd6818_write(dev, FD6818_REG_DCS_CODE, (uint16_t)(word & 0xFFFu));
+ 		fd6818_write(dev, FD6818_REG_DCS_CODE, (uint16_t)(DCS_HIGH_HALF | ((word >> 12) & 0xFFFu)));
+@@ -402,5 +405,23 @@ bool fd6818_tone_found(uint16_t r0c, fd6818_tone_t type)
+ bool fd6818_rx_tone_ok(fd6818_t *dev, fd6818_tone_t type)
+ {
+-	return type == FD6818_TONE_NONE || fd6818_tone_found(fd6818_read(dev, FD6818_REG_CSS_STATUS), type);
++	if (type == FD6818_TONE_NONE)
++		return true;
++	bool found = fd6818_tone_found(fd6818_read(dev, FD6818_REG_CSS_STATUS), type);
++	if (!found || type == FD6818_TONE_CTCSS) {
++		dev->dcs_tail_armed = false;
++		return found;
++	}
++	// Some RF revisions expose only the established 0x0C flags. Trust CTCSS1
++	// only after both status words agreed on the code without a tail.
++	uint16_t status = fd6818_read(dev, FD6818_REG_SUBAUDIO_STATUS);
++	uint16_t code = status & 0x0C00u;
++	uint16_t expected = type == FD6818_TONE_DCS ? 0x0400u : 0x0800u;
++	if (code && code != expected)
++		return true;
++	if (status & 2u)
++		return !dev->dcs_tail_armed;
++	if (code == expected)
++		dev->dcs_tail_armed = true;
++	return true;
+ }
+ 
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index aa036de..6211dab 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -84,4 +84,5 @@ typedef struct {
+ 	uint16_t r24;		// 0x24 as it was before FM transmit cleared it, written back at the next RX state
+ 	bool r24_held;		// 0x24 is cleared and r24 holds the receive word
++	bool dcs_tail_armed;	// the auxiliary detector has confirmed this DCS code with the tail absent
+ #if CONFIG_AM_RX
+ 	bool am;		// the AM set-up is on (fd6818_set_am)
+@@ -114,4 +115,5 @@ typedef struct {
+ #define FD6818_REG_SUBAUDIO	0x51
+ #define FD6818_REG_CSS_THRESH	0x52
++#define FD6818_REG_SUBAUDIO_STATUS	0x60	// b11:10 inverted/normal DCS, b1 CTCSS1
+ #define FD6818_REG_NOISE	0x65
+ #define FD6818_REG_RSSI		0x67
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+index 549593a..5b363a6 100644
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -560,13 +560,14 @@ static void test_rx_tones(void)
+ 	chip.n = 0;
+ 	fd6818_set_rx_tone(&dev, FD6818_TONE_DCS, 023);	// the datasheet's example: word 0x763813
+-	CHECK(chip.n == 4);
++	CHECK(chip.n == 5);
+ 	CHECK(chip.log[0].reg == 0x07 && chip.log[0].val == 0x0AD7);
+-	CHECK(chip.log[1].reg == 0x08 && chip.log[1].val == 0x0813);
+-	CHECK(chip.log[2].reg == 0x08 && chip.log[2].val == 0x8763);
+-	CHECK(chip.log[3].reg == 0x51 && chip.log[3].val == 0x8045);
++	CHECK(chip.log[1].reg == 0x07 && chip.log[1].val == 0x2AD7);
++	CHECK(chip.log[2].reg == 0x08 && chip.log[2].val == 0x0813);
++	CHECK(chip.log[3].reg == 0x08 && chip.log[3].val == 0x8763);
++	CHECK(chip.log[4].reg == 0x51 && chip.log[4].val == 0x8045);
+ 
+ 	chip.n = 0;
+ 	fd6818_set_rx_tone(&dev, FD6818_TONE_DCS_INV, 023);
+-	CHECK(chip.n == 4 && chip.log[3].reg == 0x51 && chip.log[3].val == 0xA045);
++	CHECK(chip.n == 5 && chip.log[4].reg == 0x51 && chip.log[4].val == 0xA045);
+ 
+ 	chip.n = 0;
+@@ -585,4 +586,36 @@ static void test_rx_tones(void)
+ 	CHECK(fd6818_rx_tone_ok(&dev, FD6818_TONE_DCS) && !fd6818_rx_tone_ok(&dev, FD6818_TONE_CTCSS));
+ 	CHECK(fd6818_rx_tone_ok(&dev, FD6818_TONE_NONE));
++
++	for (int inv = 0; inv < 2; inv++) {
++		fd6818_tone_t type = inv ? FD6818_TONE_DCS_INV : FD6818_TONE_DCS;
++		uint16_t match = inv ? 0x0800 : 0x0400;
++		fd6818_set_rx_tone(&dev, type, 023);
++		chip.regs[0x0C] = inv ? 0x8000 : 0x4000;
++		chip.regs[0x60] = match | 2u;
++		CHECK(fd6818_rx_tone_ok(&dev, type)); // already high at acquisition
++		chip.regs[0x60] = match ^ 0x0C00u;
++		CHECK(fd6818_rx_tone_ok(&dev, type)); // wrong polarity does not arm
++		chip.regs[0x60] = 2;
++		CHECK(fd6818_rx_tone_ok(&dev, type));
++		chip.regs[0x60] = match;
++		CHECK(fd6818_rx_tone_ok(&dev, type));
++		chip.regs[0x60] = 0xFFFF;
++		CHECK(fd6818_rx_tone_ok(&dev, type)); // ignore a floating bus
++		chip.regs[0x60] = match | 2u;
++		CHECK(!fd6818_rx_tone_ok(&dev, type)); // code persists during tail
++		chip.regs[0x60] = 2;
++		CHECK(!fd6818_rx_tone_ok(&dev, type));
++		fd6818_set_rx_tone(&dev, type, 023);
++		CHECK(fd6818_rx_tone_ok(&dev, type)); // retune resets the latch
++		chip.regs[0x60] = match;
++		CHECK(fd6818_rx_tone_ok(&dev, type));
++		chip.regs[0x0C] = 0;
++		CHECK(!fd6818_rx_tone_ok(&dev, type));
++		chip.regs[0x0C] = inv ? 0x8000 : 0x4000;
++		chip.regs[0x60] = 2;
++		CHECK(fd6818_rx_tone_ok(&dev, type)); // new call
++	}
++	chip.regs[0x0C] = 0x0400;
++	CHECK(fd6818_rx_tone_ok(&dev, FD6818_TONE_CTCSS));
+ }
+ 
