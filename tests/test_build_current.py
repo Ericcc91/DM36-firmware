@@ -55,6 +55,10 @@ class StandardReceiveTools(unittest.TestCase):
         expected = ('weak-uhf-rx.patch', 'ui-bubble-palettes.patch', 'startup-cat.patch',
                     'tier3-control-replies.patch', 'night-shift-green.patch', 'ui-bubble-channels.patch',
                     'ysf-wiresx-reply.patch', 'ysf-wiresx-soft-rx.patch', 'update-cat.patch')
+        if '--p25-phase2' in arguments:
+            expected = ('p25-phase2.patch', 'p25-phase2-rx-acquisition.patch', 'p25-phase2-follow-clock.patch',
+                        'p25-phase2-sync-fade.patch', 'p25-phase2-display-test.patch') + expected + ('p25-sync-entry.patch',)
+        expected += ('m17-rx-recovery.patch', 'p25-simulcast.patch')
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')
@@ -72,6 +76,12 @@ class StandardReceiveTools(unittest.TestCase):
                 self.assertIn('CONFIG_CW=y', command)
                 self.assertIn('CONFIG_SATELLITE_TLE=n', command)
                 self.assertEqual(prepare[1], variant == 'full')
+
+    def test_phase2_keeps_the_simulcast_filter_and_omits_m17_buffers(self):
+        command, _ = self.build_command('--p25-phase2')
+        self.assertIn('CONFIG_P25=y', command)
+        self.assertIn('CONFIG_P25_TRUNK=y', command)
+        self.assertIn('CONFIG_M17=n', command)
 
     def test_explicit_opt_outs_are_independent(self):
         for module, config, other in (
