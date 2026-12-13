@@ -1,5 +1,6 @@
 {
   "es": {
+    "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
     "editor.pin.label": "Introduce el PIN de lectura CPS de seis dígitos configurado en esta radio. La lectura protegida omite las claves de cifrado. Conserva tu respaldo original de programación.",
     "editor.connect.none": "Usa el cable de programación del DM-32UV. Cierra el flasher y cualquier aplicación que use el puerto, enciende el radio normalmente, reconecta el cable y selecciona su puerto en Chrome o Edge.",
     "editor.col.crc_rejects": "Rechazos CRC",
@@ -8,6 +9,7 @@
     "editor.m17.dest_help": "Indicativo, reflector o servicio M17 (por ejemplo, #PARROT). Máximo 9 caracteres. Vacío o ALL envía a todos."
   },
   "en": {
+    "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
     "editor.pin.label": "Enter the six-digit CPS read PIN set on this radio. Protected reads omit encryption keys. Keep your original programming backup.",
     "editor.connect.none": "Use the DM-32UV programming cable. Close the flasher or other apps using the port, turn the radio on normally, reconnect the cable and select its serial port in Chrome or Edge.",
     "editor.col.crc_rejects": "CRC rejects",

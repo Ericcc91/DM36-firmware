@@ -37,6 +37,7 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("checkout", "-q", "--detach", BASE)
         git("apply", str(ASSETS / "editor.patch"))
         git("apply", str(ASSETS / "m17-destinations.patch"))
+        git("apply", str(ASSETS / "p25-adp.patch"))
         manifests = sorted(firmware_dir.resolve().glob("rfoundry-dm32-*.json"))
         if not manifests:
             raise ValueError(f"No firmware manifests in {firmware_dir}")
@@ -60,6 +61,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         write_test = tree / "tests/release-file-write.test.mjs"
         write_test.write_bytes((ASSETS / "file-write.test.mjs").read_bytes())
         subprocess.run(["node", "--test", str(test_path), str(write_test)], check=True)
+        shutil.copyfile(ASSETS / "p25-adp.test.mjs", tree / "tests/p25-adp.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/p25-adp.test.mjs")], check=True)
         paths = ["LICENSE", "NOTICE", "codeplug/index.html", "en/codeplug/index.html", "manifest.webmanifest"]
         for directory in ("static", "data"):
             paths.extend(p.relative_to(tree).as_posix() for p in sorted((tree / directory).rglob("*")) if p.is_file())

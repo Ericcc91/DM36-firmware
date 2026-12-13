@@ -1,0 +1,873 @@
+diff --git a/config/features.mk b/config/features.mk
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -360,6 +360,8 @@
+ CONFIG_AIR_AES ?= $(CONFIG_AIR)
+ # Legacy single DES-OFB on conventional P25 Phase 1 memory channels.
+ CONFIG_P25_DES ?= n
++# Legacy ARC4 voice on P25 Phase 1.
++CONFIG_P25_ADP ?= $(if $(and $(filter y,$(CONFIG_P25)),$(filter y,$(CONFIG_AIR_AES))),y,n)
+ # diagnostics: debug link commands that open an air interface session and move raw symbols, for bench tests (needs an
+ # air-framed mode such as P25 or NXDN, and DEBUGLINK; docs/spec/debuglink.md)
+ CONFIG_AIR_RAW ?= n
+@@ -380,3 +382,4 @@
+ 
++FEATURES += P25_ADP
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+@@ -491,6 +493,7 @@
+ $(if $(and $(call feature_on,HOTSPOT_M17),$(if $(and $(call feature_on,HOTSPOT),$(call feature_on,AIR)),,x)),$(error CONFIG_HOTSPOT_M17=y needs CONFIG_HOTSPOT=y and CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (the air interface it runs on)))
+ $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_RAW=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
+ $(if $(and $(call feature_on,AIR_AES),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_AES=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
++$(if $(and $(call feature_on,P25_ADP),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_ADP=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
+ $(if $(and $(call feature_on,P25_DES),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_DES=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
+ $(if $(and $(call feature_on,P25_TRUNK),$(if $(call feature_on,P25),,x)),$(error CONFIG_P25_TRUNK=y needs CONFIG_P25=y))
+ $(if $(and $(call feature_on,P25),$(if $(call feature_on,DMR),,x)),$(error CONFIG_P25=y needs CONFIG_DMR=y (its talk groups are the codeplug's contacts)))
+diff --git a/core/config.h b/core/config.h
+--- a/core/config.h
++++ b/core/config.h
+@@ -394,6 +394,9 @@
+ #ifndef CONFIG_HOTSPOT_M17
+ #define CONFIG_HOTSPOT_M17		0
+ #endif
++#ifndef CONFIG_P25_ADP
++#define CONFIG_P25_ADP (CONFIG_P25 && CONFIG_AIR_AES)
++#endif
+ #ifndef CONFIG_P25_DES
+ #define CONFIG_P25_DES			0
+ #endif
+diff --git a/core/crypto/arc4.h b/core/crypto/arc4.h
+new file mode 100644
+--- /dev/null
++++ b/core/crypto/arc4.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC
++#ifndef RFOUNDRY_ARC4_H
++#define RFOUNDRY_ARC4_H
++
++#include <stdint.h>
++
++// Generate a slice of the ARC4-drop256 stream. The caller supplies the protocol's key/MI layout.
++static inline void arc4_drop256(const uint8_t *seed, unsigned seed_len, unsigned skip,
++                                uint8_t *out, unsigned length)
++{
++	uint8_t s[256], j = 0;
++	for (unsigned i = 0; i < sizeof s; i++)
++		s[i] = (uint8_t)i;
++	for (unsigned i = 0, k = 0; i < sizeof s; i++) {
++		uint8_t x = s[i];
++		j = (uint8_t)(j + x + seed[k]);
++		s[i] = s[j];
++		s[j] = x;
++		if (++k == seed_len)
++			k = 0;
++	}
++	j = 0;
++	unsigned discard = 256u + skip;
++	for (unsigned n = 0; n < discard + length; n++) {
++		uint8_t i = (uint8_t)(n + 1), x = s[i];
++		j = (uint8_t)(j + x);
++		uint8_t y = s[j];
++		s[i] = y;
++		s[j] = x;
++		if (n >= discard)
++			*out++ = s[(uint8_t)(x + y)];
++	}
++	volatile uint8_t *wipe = s;
++	for (unsigned i = 0; i < sizeof s; i++)
++		wipe[i] = 0;
++}
++#endif
+diff --git a/core/dmr/dmrAes.c b/core/dmr/dmrAes.c
+--- a/core/dmr/dmrAes.c
++++ b/core/dmr/dmrAes.c
+@@ -5,6 +5,7 @@
+ #if CONFIG_AIR_AES && CONFIG_DMR_PRIVACY	// the whole file
+ #include "dmrAes.h"
+ #include "crypto/aes256.h"
++#include "crypto/arc4.h"
+ #include "dmr/ambe/ambeFec.h"
+ 
+ #include <string.h>
+@@ -43,31 +44,11 @@
+ // Drop 256 bytes, then use seven per AMBE frame, including erased or silent frames.
+ static void arc4_generate(dmr_aes_t *a)
+ {
+-	uint8_t state[256], seed[DMR_ARC4_KEY_BYTES + 4];
++	uint8_t seed[DMR_ARC4_KEY_BYTES + 4];
+ 	memcpy(seed, a->key, DMR_ARC4_KEY_BYTES);
+ 	for (unsigned i = 0; i < 4; i++)
+ 		seed[DMR_ARC4_KEY_BYTES + i] = (uint8_t)(a->mi >> (24 - 8 * i));
+-	for (unsigned i = 0; i < sizeof state; i++)
+-		state[i] = (uint8_t)i;
+-	uint8_t j = 0;
+-	for (unsigned i = 0; i < sizeof state; i++) {
+-		uint8_t x = state[i];
+-		j = (uint8_t)(j + x + seed[i % sizeof seed]);
+-		state[i] = state[j];
+-		state[j] = x;
+-	}
+-	j = 0;
+-	for (unsigned n = 0; n < 256 + DMR_AES_SF_BYTES; n++) {
+-		uint8_t i = (uint8_t)(n + 1);
+-		uint8_t x = state[i];
+-		j = (uint8_t)(j + x);
+-		uint8_t y = state[j];
+-		state[i] = y;
+-		state[j] = x;
+-		if (n >= 256)
+-			a->ks[n - 256] = state[(uint8_t)(x + y)];
+-	}
+-	wipe(state, sizeof state);
++	arc4_drop256(seed, sizeof seed, 0, a->ks, DMR_AES_SF_BYTES);
+ 	wipe(seed, sizeof seed);
+ }
+ 
+diff --git a/core/hostlink/build_info.c b/core/hostlink/build_info.c
+--- a/core/hostlink/build_info.c
++++ b/core/hostlink/build_info.c
+@@ -41,6 +41,11 @@
+ #elif CONFIG_P25
+ #define P25_FEATURES	"P25,"
+ #endif
++#if CONFIG_P25_ADP
++#define P25_ADP_FEATURE "P25_ADP,"
++#else
++#define P25_ADP_FEATURE ""
++#endif
+ #if CONFIG_P25_DES
+ #define P25_DES_FEATURE	"P25_DES,"
+ #else
+@@ -239,11 +244,11 @@
+ // P25, NXDN and YSF run where the board's air interface carries them: the Codeplug Editor offers their channels only there
+ const char *build_modes_now(void)
+ {
+-	static char modes[72];
++	static char modes[80];
+ 	modes[0] = '\0';
+ #if CONFIG_P25
+ 	if (radio_p25_fits())
+-		strcat(modes, P25_FEATURES P25_DES_FEATURE);
++		strcat(modes, P25_FEATURES P25_DES_FEATURE P25_ADP_FEATURE);
+ #endif
+ #if CONFIG_NXDN
+ 	if (radio_nxdn_fits()) {
+diff --git a/core/p25/p25.h b/core/p25/p25.h
+--- a/core/p25/p25.h
++++ b/core/p25/p25.h
+@@ -19,7 +19,13 @@
+ #if CONFIG_P25_DES
+ #include "crypto/des.h"
+ #endif
++#if CONFIG_P25_ADP
++#include "p25_adp.h"
++#endif
+ typedef union {
++#if CONFIG_P25_ADP
++	p25_adp_t adp;
++#endif
+ 	aes_ofb_t aes;
+ #if CONFIG_P25_DES
+ 	des_ofb_t des;
+@@ -62,6 +68,7 @@
+ #define P25_ES_BYTES		12	// MI 9, ALGID 1, KID 2
+ #define P25_HDR_BYTES		15	// MI 9, MFID 1, ALGID 1, KID 2, TGID 2
+ #define P25_ALGID_CLEAR		0x80
++#define P25_ALGID_ADP		0xAA
+ #define P25_ALGID_DES_OFB	0x81
+ 
+ // The unit's length in symbols for a data unit ID; 0 for one whose length is not fixed (a packet) or not known
+diff --git a/core/p25/p25_adp.h b/core/p25/p25_adp.h
+new file mode 100644
+--- /dev/null
++++ b/core/p25/p25_adp.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC
++#ifndef RFOUNDRY_P25_ADP_H
++#define RFOUNDRY_P25_ADP_H
++
++#include "crypto/arc4.h"
++#include <stdbool.h>
++#include <string.h>
++
++#define P25_ADP_KEY_BYTES 5
++// Nine 11-byte IMBE words with a two-byte low-speed data interval before the ninth.
++#define P25_ADP_LDU_BYTES 101
++typedef struct {
++	uint8_t mask[P25_ADP_LDU_BYTES];
++	uint8_t pos;
++} p25_adp_t;
++
++static inline void p25_adp_start(p25_adp_t *s, const uint8_t *key, const uint8_t *mi, bool ldu2)
++{
++	uint8_t seed[P25_ADP_KEY_BYTES + 8];
++	memcpy(seed, key, P25_ADP_KEY_BYTES);
++	memcpy(seed + P25_ADP_KEY_BYTES, mi, 8);
++	arc4_drop256(seed, sizeof seed, 11u + (ldu2 ? P25_ADP_LDU_BYTES : 0u), s->mask, sizeof s->mask);
++	s->pos = 0;
++	volatile uint8_t *wipe = seed;
++	for (unsigned i = 0; i < sizeof seed; i++)
++		wipe[i] = 0;
++}
++
++static inline void p25_adp_voice(p25_adp_t *s, uint8_t voice[11], bool after_lsd)
++{
++	if (after_lsd)
++		s->pos += 2;
++	for (unsigned i = 0; i < 11; i++)
++		voice[i] ^= s->mask[s->pos++];
++}
++#endif
+diff --git a/core/p25/p25_call.c b/core/p25/p25_call.c
+--- a/core/p25/p25_call.c
++++ b/core/p25/p25_call.c
+@@ -28,6 +28,10 @@
+ uint8_t p25_cipher_key_bytes(uint8_t alg)
+ {
+ 	switch (alg) {
++#if CONFIG_P25_ADP
++	case P25_ALGID_ADP:
++		return P25_ADP_KEY_BYTES;
++#endif
+ 	case P25_ALGID_AES256:
+ 		return AES256_KEY_BYTES;
+ #if CONFIG_P25_DES
+@@ -41,6 +45,12 @@
+ 
+ static void ofb_start(p25_ofb_t *o, uint8_t alg, const uint8_t *key, const uint8_t *mi, bool ldu2)
+ {
++#if CONFIG_P25_ADP
++	if (alg == P25_ALGID_ADP) {
++		p25_adp_start(&o->adp, key, mi, ldu2);
++		return;
++	}
++#endif
+ #if CONFIG_P25_DES
+ 	if (alg == P25_ALGID_DES_OFB) {
+ 		des_ofb_init(&o->des, key, mi);
+@@ -57,6 +67,12 @@
+ 
+ static void ofb_voice(p25_ofb_t *o, uint8_t alg, uint8_t voice[P25_IMBE_BYTES], bool after_lsd)
+ {
++#if CONFIG_P25_ADP
++	if (alg == P25_ALGID_ADP) {
++		p25_adp_voice(&o->adp, voice, after_lsd);
++		return;
++	}
++#endif
+ #if CONFIG_P25_DES
+ 	if (alg == P25_ALGID_DES_OFB) {
+ 		if (after_lsd)
+@@ -318,7 +334,12 @@
+ #endif
+ 			p25_ldu_es_put(t->unit, es);
+ 		}
+-		p25_ldu_lsd_put(t->unit, lsd);
++#if CONFIG_P25_ADP
++		if (t->enc_key && t->enc_alg == P25_ALGID_ADP)
++			p25_ldu_lsd_put(t->unit, &t->ofb.adp.mask[8 * P25_IMBE_BYTES]);
++		else
++#endif
++			p25_ldu_lsd_put(t->unit, lsd);
+ 	} else if (state == TX_TERM) {
+ 		t->nsyms = t->ready = P25_TDU_SYMS;
+ 		p25_unit_begin(t->unit, t->nsyms, t->nac, P25_DUID_TDU, t->ss);
+diff --git a/core/p25/p25_codeplug.c b/core/p25/p25_codeplug.c
+--- a/core/p25/p25_codeplug.c
++++ b/core/p25/p25_codeplug.c
+@@ -44,9 +44,10 @@
+ 	out->rx_nac = rx;
+ 	out->tx_nac = tx;
+ 	bool enc = len >= 6 && (b[5] & P25_CP_ENC_AES) != 0;
+-	out->des = enc && (b[5] & P25_CP_ENC_DES) != 0;
+-	out->aes = enc && !out->des;
+-	out->kid = out->aes || out->des ? rd16(b, len, 6) : 0u;
++	out->adp = enc && (b[5] & P25_CP_ENC_ADP) != 0;
++	out->des = !out->adp && enc && (b[5] & P25_CP_ENC_DES) != 0;
++	out->aes = enc && !out->des && !out->adp;
++	out->kid = enc ? rd16(b, len, 6) : 0u;
+ }
+ 
+ void p25_conv_encode(const p25_conv_t *c, uint8_t out[P25_CP_CONV_LEN])
+@@ -55,8 +56,8 @@
+ 	uint16_t tx_dflt = c->rx_nac == P25_NAC_ANY ? P25_NAC_DEFAULT : c->rx_nac;
+ 	wr16(&out[1], c->rx_nac == P25_NAC_DEFAULT ? 0u : (uint16_t)(P25_CP_NAC_SET | (c->rx_nac & 0x0FFFu)));
+ 	wr16(&out[3], c->tx_nac == tx_dflt ? 0u : (uint16_t)(P25_CP_NAC_SET | (c->tx_nac & 0x0FFFu)));
+-	out[5] = c->des ? P25_CP_ENC_AES | P25_CP_ENC_DES : c->aes ? P25_CP_ENC_AES : 0u;
+-	wr16(&out[6], c->aes || c->des ? c->kid : 0u);
++	out[5] = c->adp ? P25_CP_ENC_AES | P25_CP_ENC_ADP : c->des ? P25_CP_ENC_AES | P25_CP_ENC_DES : c->aes ? P25_CP_ENC_AES : 0u;
++	wr16(&out[6], c->aes || c->des || c->adp ? c->kid : 0u);
+ }
+ 
+ uint32_t p25_unit_id_decode(const uint8_t *b, int len, uint32_t dmr_id)
+@@ -258,6 +259,7 @@
+ 	int n = codeplug_tag_params(number, ch, p, P25_TCH_PARAMS_LEN);
+ 	out->follow_all = n >= 1 && (p[0] & P25_TCH_FOLLOW_ALL) != 0;
+ 	out->rx_key = n >= 1 && (p[0] & P25_TCH_RX_KEY) != 0;
++	out->rx_adp = out->rx_key && (p[0] & P25_TCH_RX_ADP) != 0;
+ 	out->rx_des = out->rx_key && (p[0] & P25_TCH_RX_DES) != 0;
+ 	out->rx_kid = out->rx_key && n >= (int)P25_TCH_PARAMS_LEN ? rd16(p, n, 1) : 0;
+ 	// A key in this tag applies to receive only. This follower does not negotiate protected TX.
+diff --git a/core/p25/p25_codeplug.h b/core/p25/p25_codeplug.h
+--- a/core/p25/p25_codeplug.h
++++ b/core/p25/p25_codeplug.h
+@@ -29,6 +29,7 @@
+ #define P25_CP_CONV_LEN		8u
+ #define P25_CP_ENC_AES		0x01u	// byte 5: AES-256 (docs/spec/air-encryption.md): sent encrypted, heard decrypted; bytes 6-7
+ 					// the key id (LE) of a key of the keyring (codeplug_traffic_key, system 0xFF). Absent bytes: clear
++#define P25_CP_ENC_ADP		0x04u
+ #define P25_CP_ENC_DES		0x02u	// with bit 0 set so legacy firmware will still require a key
+ enum { P25_SQUELCH_NORMAL, P25_SQUELCH_SELECTIVE };
+ typedef struct {
+@@ -36,6 +37,7 @@
+ 	uint16_t tx_nac;
+ 	uint8_t squelch;	// P25_SQUELCH_*
+ 	bool aes;		// AES-256 on this channel
++	bool adp;
+ 	bool des;		// DES-OFB on this channel, superseding the legacy AES flag
+ 	uint16_t kid;		// its key id
+ } p25_conv_t;
+@@ -116,6 +118,7 @@
+ // A trunked channel's parameter block (4)
+ #define P25_TCH_FOLLOW_ALL	0x01u
+ #define P25_TCH_RX_KEY		0x02u
++#define P25_TCH_RX_ADP		0x08u
+ #define P25_TCH_RX_DES		0x04u
+ #define P25_TCH_PARAMS_LEN	3u
+ #define P25_TAG_NO_FALLBACK	0x10u	// tag flag (a kind bit): no fallback on this channel
+@@ -135,7 +138,7 @@
+ 	p25_iden_t iden[P25_CP_IDEN_MAX];
+ 	uint16_t talk_group;
+ 	bool follow_all;
+-	bool rx_key, rx_des;
++	bool rx_key, rx_des, rx_adp;
+ 	uint16_t rx_kid;
+ 	uint16_t fallback;		// channel number, 0 = none
+ } p25_trunk_cfg_t;
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -228,9 +228,9 @@
+ 		// us; a channel that calls a unit or everyone keeps only the last two
+ 		cfg->rx_nac = cc.conv.rx_nac;
+ 		cfg->tx_nac = cc.conv.tx_nac;
+-		cfg->enc_tx = cc.conv.aes || cc.conv.des;
++		cfg->enc_tx = cc.conv.aes || cc.conv.des || cc.conv.adp;
+ #if CONFIG_AIR_AES
+-		cfg->enc_alg = cc.conv.des ? P25_ALGID_DES_OFB : P25_ALGID_AES256;
++		cfg->enc_alg = cc.conv.adp ? P25_ALGID_ADP : cc.conv.des ? P25_ALGID_DES_OFB : P25_ALGID_AES256;
+ 		cfg->enc_kid = cc.conv.kid;
+ #endif
+ 		if (cc.conv.squelch == P25_SQUELCH_SELECTIVE)
+@@ -468,8 +468,8 @@
+ 	talk_lc(&cfg->tx_lc, false, l->talk_group);
+ 	cfg->trunk = true;
+ #if CONFIG_AIR_AES
+-	if (l->rx_key && l->rx_kid != 0) {
+-		cfg->enc_alg = l->rx_des ? P25_ALGID_DES_OFB : P25_ALGID_AES256;
++	if (l->rx_key && (l->rx_kid != 0 || l->rx_adp)) {
++		cfg->enc_alg = l->rx_adp ? P25_ALGID_ADP : l->rx_des ? P25_ALGID_DES_OFB : P25_ALGID_AES256;
+ 		cfg->enc_kid = l->rx_kid;
+ 	}
+ #endif
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3344,7 +3344,7 @@
+ 			continue;
+ #if CONFIG_P25
+ 		// DES-OFB is provisioned in the CPS and preserved during edits on the radio.
+-		if (r == CE_AES && p25 && ced_air.p25.des)
++		if (r == CE_AES && p25 && (ced_air.p25.des || ced_air.p25.adp))
+ 			continue;
+ #endif
+ 		if (r == CE_NXDN_SCRAMBLER) {
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2875,7 +2875,8 @@
+ // A P25 or NXDN call coming in (air_call): whether one is heard now, and its fields
+ typedef struct {
+ 	const char *name, *dst_name;
+-	bool played, enc, unit, des;
++	bool played, enc, unit;
++	const char *cipher;
+ 	uint32_t src, dst;
+ } air_call_t;
+ 
+@@ -2886,7 +2887,7 @@
+ 		const radio_p25_view_t *p = &v->p25;
+ 		c->played = (p->flags & RADIO_P25_PLAYED) != 0;
+ 		c->enc = (p->flags & RADIO_P25_ENC) != 0;
+-		c->des = p->enc_alg == P25_ALGID_DES_OFB;
++		c->cipher = p->enc_alg == P25_ALGID_ADP ? "ADP " : p->enc_alg == P25_ALGID_DES_OFB ? "DES-OFB " : "AES ";
+ 		c->unit = (p->flags & RADIO_P25_UNIT) != 0;
+ 		c->name = v->air_src_name;
+ 		c->dst_name = v->air_dst_name;
+@@ -2900,7 +2901,7 @@
+ 		const radio_nxdn_view_t *n = &v->nxdn;
+ 		c->played = (n->flags & RADIO_NXDN_PLAYED) != 0;
+ 		c->enc = (n->flags & RADIO_NXDN_ENC) != 0;
+-		c->des = false;
++		c->cipher = "AES ";
+ 		c->unit = (n->flags & RADIO_NXDN_UNIT) != 0;
+ 		c->name = v->air_src_name;
+ 		c->dst_name = v->air_dst_name;
+@@ -2982,7 +2983,7 @@
+ 		caller_omitted = !with_id && c->src != 0;
+ 		sb_init(&b, buf, sizeof buf);
+ 		if (c->enc)
+-			sb_str(&b, c->des ? "DES-OFB " : "AES ");
++			sb_str(&b, c->cipher);
+ 		if (with_id) {
+ 			if (c->name[0]) {
+ 				sb_str(&b, c->name);
+diff --git a/docs/spec/air-encryption.md b/docs/spec/air-encryption.md
+--- a/docs/spec/air-encryption.md
++++ b/docs/spec/air-encryption.md
+@@ -24,9 +24,21 @@
+ | Unique IV | Output feedback leaks the plaintext if a key is used twice with the same IV. Every transmission takes a fresh one from `air_nonce()`: AES-256 under the key of `epoch (2) / transmission count (4) / time in ms (4) / zeros`. The epoch is `settings_t.air_epoch`, raised by one at each boot, so no start repeats another's; the count restarts at 0 at each boot |
+ | Secrets | The keyring uses traffic-key records ([channel-modes.md](channel-modes.md) 5.4). Codeplug exports and zone shares omit key material. |
+ 
++### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
+ ## 2. P25 (`CODEPLUG_KIND_P25`)
+ 
+-### 2.1 On air
++#### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
++## 2.1 On air
+ 
+ | Field | Value |
+ |---|---|
+@@ -35,7 +47,13 @@
+ | Message indicator | 72 bits on air: the first 64 are the cipher's, the last 8 are sent as 0 (and ignored on receive). The HDU carries the first superframe's; each LDU2 carries the **next** superframe's |
+ | Next indicator | The LFSR x^64 + x^62 + x^46 + x^38 + x^27 + x^15 + 1 shifted 64 times: what an LDU2 sends, and what a receiver steps to when an LDU2's encryption sync is lost |
+ 
+-### 2.2 The keystream
++#### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
++## 2.2 The keystream
+ 
+ Output feedback (SP 800-38A 6.4), key = the channel's, 128-bit IV = the 64-bit indicator followed by the indicator
+ stepped once (2.1). The first 16 octets of output are discarded. Then, per superframe:
+@@ -52,7 +70,13 @@
+ as for clear voice), so encrypted voice has the frame structure, status symbols and error correction of clear voice.
+ Silence frames sent to fill an LDU are encrypted too.
+ 
+-### 2.3 Receive
++#### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
++## 2.3 Receive
+ 
+ | Case | What happens |
+ |---|---|
+@@ -61,12 +85,24 @@
+ | A late entry | The first LDU2's encryption sync gives the next superframe's indicator: voice plays from the following LDU1. Each LDU2 resynchronizes |
+ | Wrong key | Noise: the engine cannot tell (there is no check value) |
+ 
+-### 2.4 The channel block
++#### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
++## 2.4 The channel block
+ 
+ Bytes 5-7 of the P25 conventional parameter block ([p25-codeplug.md](p25-codeplug.md) 2): byte 5 bit 0 AES-256 on, bytes
+ 6-7 the key ID (little endian). Blocks without them (older codeplugs) are clear.
+ 
+-### 2.5 Legacy DES-OFB (`CONFIG_P25_DES`)
++#### P25 ADP (ARC4-40)
++
++With `P25_ADP` enabled, ALGID `0xAA` identifies a five-octet key. The seed is the key followed by the first eight MI octets in air order. After the initial 256 octets, skip the eleven-octet header interval. Each LDU consumes nine eleven-octet voice words and two LSD octets before the ninth word. LDU2 announces the next superframe’s MI. The current MI remains in use through its last voice word.
++
++In conventional tags byte 5 uses bits 0 and 2 for ADP. In trunked receive-key tags byte 0 uses bits 1 and 3. The radio looks up the algorithm and the 16-bit key ID together. A missing key or a build with ADP disabled refuses encrypted PTT.
++
++## 2.5 Legacy DES-OFB (`CONFIG_P25_DES`)
+ 
+ A conventional P25 Phase 1 memory channel in the CPS can use single DES-OFB and an eight-octet traffic key of
+ algorithm `0x81`. This is for interoperability with legacy systems. NIST withdrew single DES because its
+diff --git a/docs/user/04-programming.md b/docs/user/04-programming.md
+--- a/docs/user/04-programming.md
++++ b/docs/user/04-programming.md
+@@ -340,3 +340,7 @@
+ - Writes are refused while the radio's settings area holds another firmware's data. See "Settings are not kept" in
+   [Troubleshooting](20-troubleshooting.md#settings-are-not-kept).
+ - The calibration area accepts writes only to its own bytes. Don't edit calibration with a CPS.
++
++### P25 ADP (ARC4-40)
++
++In the CPS keyring, choose **P25 ADP (ARC4-40)**, enter a four-digit hexadecimal key ID and a ten-digit hexadecimal key. Select that entry in the P25 channel’s **Encryption** field and write the codeplug. Both radios need the same ID and key. Conventional channels support transmit and receive. A trunked channel with a receive key remains listen-only.
+diff --git a/site/i18n/en.json b/site/i18n/en.json
+--- a/site/i18n/en.json
++++ b/site/i18n/en.json
+@@ -2065,6 +2065,7 @@
+  "editor.keys.title": "Traffic keys",
+  "editor.keys.intro": "Add a key for the mode and select its ID on the channel. Both radios need the same ID and key. Codeplug exports omit keys.",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+  "editor.keys.alg.nxdn_scrambler": "NXDN scrambler",
+diff --git a/site/i18n/es.json b/site/i18n/es.json
+--- a/site/i18n/es.json
++++ b/site/i18n/es.json
+@@ -2065,6 +2065,7 @@
+  "editor.keys.title": "Claves de tráfico",
+  "editor.keys.intro": "Añade una clave para el modo y selecciona su ID en el canal. Ambas radios necesitan el mismo ID y la misma clave. Las exportaciones del codeplug omiten las claves.",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+  "editor.keys.alg.nxdn_scrambler": "Scrambler NXDN",
+diff --git a/site/i18n/it.json b/site/i18n/it.json
+--- a/site/i18n/it.json
++++ b/site/i18n/it.json
+@@ -2065,6 +2065,7 @@
+  "editor.keys.title": "Chiavi di traffico",
+  "editor.keys.intro": "Aggiungi una chiave per la modalità e seleziona il suo ID nel canale. Entrambe le radio devono usare lo stesso ID e la stessa chiave. Le esportazioni del codeplug omettono le chiavi.",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+  "editor.keys.alg.nxdn_scrambler": "Scrambler NXDN",
+diff --git a/site/i18n/zh.json b/site/i18n/zh.json
+--- a/site/i18n/zh.json
++++ b/site/i18n/zh.json
+@@ -2065,6 +2065,7 @@
+  "editor.keys.title": "通信密钥",
+  "editor.keys.intro": "添加对应模式的密钥并在信道中选择其 ID。两台电台必须使用相同的 ID 和密钥。导出的码存储文件省略密钥。",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+  "editor.keys.alg.nxdn_scrambler": "NXDN 扰码",
+diff --git a/site/static/js/codeplug/channelmodes.js b/site/static/js/codeplug/channelmodes.js
+--- a/site/static/js/codeplug/channelmodes.js
++++ b/site/static/js/codeplug/channelmodes.js
+@@ -389,7 +389,7 @@
+ 		const mod = kindRow(c.kind)?.module;
+ 		let params = src ? src.params : new Uint8Array(0);
+ 		if (mod && !(src && sameValue(mod.decode(src.params), c.params))) params = mod.encode(c.params, src?.params ?? null);
+-		const tx = c.tagTx && !(mod?.rxKeyOnly && (c.params?.aes || c.params?.des));
++		const tx = c.tagTx && !(mod?.rxKeyOnly && (c.params?.aes || c.params?.des || c.params?.adp));
+ 		let flags = (src ? src.flags & (0xF0 | TAG.reserved) : 0) | (tx ? TAG.tx : 0) | (c.baseOwn ? TAG.baseOwn : 0);
+ 		for (const [k, bit] of Object.entries(mod?.flags ?? {})) flags = c[k] ? flags | bit : flags & ~bit;
+ 		const fb = fallbackOut(c.fallback, src?.fbChan, src?.fbCheck);
+@@ -548,6 +548,7 @@
+ // The algorithms the editor knows: P25's ALGID and NXDN's cipher type, the key id's range and how it is written
+ export const KEY_ALGS = [
+ 	{ alg: 0x84, token: "p25", idMax: 0xFFFF, hex: true },
++	{ alg: 0xAA, token: "p25adp", idMax: 0xFFFF, hex: true, bytes: 5, feature: "P25_ADP" },
+ 	{ alg: 0x81, token: "p25des", idMax: 0xFFFF, hex: true, bytes: 8, feature: "P25_DES" },
+ 	{ alg: 3, token: "nxdn", idMax: 63, hex: false },
+ 	{ alg: 0x25, token: "dmr", idMin: 1, idMax: 255, hex: false },	// DMR AES-256, Motorola layout
+diff --git a/site/static/js/codeplug/mode_p25.js b/site/static/js/codeplug/mode_p25.js
+--- a/site/static/js/codeplug/mode_p25.js
++++ b/site/static/js/codeplug/mode_p25.js
+@@ -34,9 +34,10 @@
+ 	if (tx === NAC_ANY || tx === NAC_REPEAT_ANY) tx = txDflt;
+ 	// Bit 0 requires encryption. Bit 1 selects DES-OFB, preserving older readers' existing encryption guard.
+ 	const enc = (u8(b, 5) & 1) !== 0;
+-	const des = enc && (u8(b, 5) & 2) !== 0;
+-	return { squelch: sq === 1 ? 1 : 0, rxNac: rx, txNac: tx, aes: enc && !des, keyId: enc ? u16(b, 6) : 0,
+-		...(des ? { des } : {}) };
++	const adp = enc && (u8(b, 5) & 4) !== 0;
++	const des = !adp && enc && (u8(b, 5) & 2) !== 0;
++	return { squelch: sq === 1 ? 1 : 0, rxNac: rx, txNac: tx, aes: enc && !des && !adp, keyId: enc ? u16(b, 6) : 0,
++		...(des ? { des } : {}), ...(adp ? { adp } : {}) };
+ }
+ 
+ export function encodeConv(p, prev = null) {
+@@ -44,8 +45,8 @@
+ 	v[0] = (v[0] & ~3) | (p.squelch === 1 ? 1 : 0);
+ 	put16(v, 1, nacOut(p.rxNac, NAC_DEFAULT));
+ 	put16(v, 3, nacOut(p.txNac, p.rxNac === NAC_ANY ? NAC_DEFAULT : p.rxNac));
+-	v[5] = (v[5] & ~3) | (p.des ? 3 : p.aes ? 1 : 0);
+-	put16(v, 6, p.aes || p.des ? p.keyId & 0xFFFF : 0);
++	v[5] = (v[5] & ~7) | (p.adp ? 5 : p.des ? 3 : p.aes ? 1 : 0);
++	put16(v, 6, p.aes || p.des || p.adp ? p.keyId & 0xFFFF : 0);
+ 	return v;
+ }
+ 
+@@ -76,7 +77,7 @@
+ 		{ ...nacFieldDef("rxNac", "editor.p25.rx_nac"), blank: NAC_DEFAULT, help: "editor.p25.nac_any" },
+ 		{ ...nacFieldDef("txNac", "editor.p25.tx_nac"), blank: (p) => (p.rxNac === NAC_ANY ? NAC_DEFAULT : p.rxNac) },
+ 		{ key: "aes", label: "editor.p25.encryption", type: "bool", help: "editor.p25.aes_help",
+-			ciphers: [["aes", "p25"], ["des", "p25des"]] },
++			ciphers: [["aes", "p25"], ["des", "p25des"], ["adp", "p25adp"]] },
+ 		{ key: "keyId", label: "editor.p25.key_id", type: "hex", min: 0, max: 0xFFFF, digits: 4, format: (v) => v.toString(16).toUpperCase().padStart(4, "0") },
+ 	],
+ 	validate(c, p, problem) {
+@@ -249,13 +250,14 @@
+ 	decode: (b) => {
+ 		const flags = u8(b, 0);
+ 		const hasKey = (flags & 2) !== 0;
+-		const des = hasKey && (flags & 4) !== 0;
+-		return { followAll: (flags & 1) !== 0, aes: hasKey && !des, des, keyId: hasKey ? u16(b, 1) : 0 };
++		const adp = hasKey && (flags & 8) !== 0;
++		const des = !adp && hasKey && (flags & 4) !== 0;
++		return { followAll: (flags & 1) !== 0, aes: hasKey && !des && !adp, des, ...(adp ? { adp } : {}), keyId: hasKey ? u16(b, 1) : 0 };
+ 	},
+ 	encode: (p, prev) => {
+-		const keyed = p.aes || p.des;
++		const keyed = p.aes || p.des || p.adp;
+ 		const v = grow(prev, keyed ? 3 : 1);
+-		v[0] = (v[0] & ~7) | (p.followAll ? 1 : 0) | (p.des ? 6 : p.aes ? 2 : 0);
++		v[0] = (v[0] & ~15) | (p.followAll ? 1 : 0) | (p.adp ? 10 : p.des ? 6 : p.aes ? 2 : 0);
+ 		if (keyed) put16(v, 1, p.keyId & 0xFFFF);
+ 		else if ((u8(prev, 0) & 2) !== 0 && v.length >= 3) put16(v, 1, 0);
+ 		return v;
+@@ -263,7 +265,7 @@
+ 	fields: () => [
+ 		{ key: "followAll", label: "editor.p25.follow_all", type: "bool" },
+ 		{ key: "aes", label: "editor.p25.encryption", type: "bool", help: "editor.p25.trunk_rx_key_help",
+-			ciphers: [["aes", "p25"], ["des", "p25des"]], rxOnly: true },
++			ciphers: [["aes", "p25"], ["des", "p25des"], ["adp", "p25adp"]], rxOnly: true },
+ 	],
+ 	validate: (c, p, problem) => tgRange(c, problem),
+ };
+diff --git a/site/static/js/editor/views.js b/site/static/js/editor/views.js
+--- a/site/static/js/editor/views.js
++++ b/site/static/js/editor/views.js
+@@ -93,7 +93,7 @@
+ // Frequencies of its own: a trunked kind's are its system's
+ const ownFreqs = (r) => !r.kind || kindMod(r)?.ownFreqs !== false;
+ // Receive only: for a channel of a kind, its tag's transmit allowed turned round (the record is receive only)
+-const keyedRxOnly = (r) => kindMod(r)?.rxKeyOnly && (r.params?.aes || r.params?.des);
++const keyedRxOnly = (r) => kindMod(r)?.rxKeyOnly && (r.params?.aes || r.params?.des || r.params?.adp);
+ const rxOnlyGet = (r) => (r.kind ? !r.tagTx || Boolean(keyedRxOnly(r)) : r.rxOnly);
+ const rxOnlySet = (r, v) => {
+ 	// Column setters return an error string or nothing, never the assigned Boolean: Bulk Edit treats truthy as an error.
+@@ -180,9 +180,9 @@
+ 		options: () => aesOptions(m, t, alg, null, "editor.none"),
+ 		set: (r, id) => {
+ 			if (!dmr) {
+-				if (token === "p25" && r.params?.des && id == null) return;
++				if (token === "p25" && (r.params?.des || r.params?.adp) && id == null) return;
+ 				r.params = { ...r.params, aes: id != null, keyId: id ?? 0 };
+-				if (token === "p25" && id != null) r.params.des = false;
++				if (token === "p25" && id != null) r.params.des = r.params.adp = false;
+ 			} else if (id != null || r.dmrPrivacy === DMR_PRIV.aes || r.dmrAesKid) {
+ 				r.dmrPrivacy = id != null ? DMR_PRIV.aes : DMR_PRIV.off;
+ 				r.dmrPrivacyKey = id ?? 0;
+diff --git a/site/tests/channel-aes.test.mjs b/site/tests/channel-aes.test.mjs
+--- a/site/tests/channel-aes.test.mjs
++++ b/site/tests/channel-aes.test.mjs
+@@ -137,3 +137,29 @@
+ 	assert.deepEqual(disabled.options(p25).map(([id]) => id), [null, "aes:5"]);
+ 	assert.ok(disabled.options(restored.channels[0]).some(([id]) => id === "des:0"));
+ });
++
++test("P25 ADP uses a dedicated five-byte key and preserves conventional and trunked selections", () => {
++	const m = empty();
++	m.keyring = [{ alg: 0xAA, id: 0xFFFF, key: "0123456789" }, { alg: 0x84, id: 0xFFFF, key: "AA".repeat(32) }];
++	assert.equal(validKeyHex(0xAA, "0123456789"), true);
++	assert.equal(validKeyHex(0xAA, "01234567"), false);
++	for (const kind of [2, 3]) {
++		const ch = newChannel({ name: "ADP", rxHz: 433000000, txHz: 433000000 });
++		setKind(m, ch, kind);
++		m.channels.push(ch);
++		const field = channelForm(m, (s) => s, { features: "P25,P25_TRUNK,P25_ADP" })
++			.find((f) => f.key === `k${kind}.encryption`);
++		assert.ok(field.options(ch).some(([id]) => id === "adp:65535"));
++		field.set(ch, "adp:65535");
++		assert.equal(field.get(ch), "adp:65535");
++		if (kind === 3) assert.equal(ch.tagTx, false);
++	}
++	const image = encode(m);
++	for (const ch of decode(image).channels) {
++		assert.equal(ch.params.adp, true);
++		assert.equal(ch.params.aes, false);
++		assert.equal(ch.params.keyId, 65535);
++	}
++	withoutSecrets(image.bytes);
++	assert.deepEqual(decode(image).keyring, []);
++});
+diff --git a/tests/host/p25CodeplugTest.c b/tests/host/p25CodeplugTest.c
+--- a/tests/host/p25CodeplugTest.c
++++ b/tests/host/p25CodeplugTest.c
+@@ -111,12 +111,12 @@
+ 			p25_conv_encode(&c, e);
+ 			CHECK(len == P25_CP_CONV_LEN && memcmp(e, b, sizeof e) == 0);
+ 		} else if (strcmp(w[0], "p25aesenc") == 0) {
+-			p25_conv_t c = { (uint16_t)h(w[1]), (uint16_t)h(w[2]), (uint8_t)h(w[3]), h(w[4]) != 0, false, (uint16_t)h(w[5]) };
++			p25_conv_t c = { (uint16_t)h(w[1]), (uint16_t)h(w[2]), (uint8_t)h(w[3]), h(w[4]) != 0, false, false, (uint16_t)h(w[5]) };
+ 			uint8_t e[P25_CP_CONV_LEN];
+ 			p25_conv_encode(&c, e);
+ 			CHECK(unhex(w[6], b, sizeof b) == P25_CP_CONV_LEN && memcmp(e, b, P25_CP_CONV_LEN) == 0);
+ 		} else if (strcmp(w[0], "p25enc") == 0) {
+-			p25_conv_t c = { (uint16_t)h(w[1]), (uint16_t)h(w[2]), (uint8_t)h(w[3]), false, false, 0 };
++			p25_conv_t c = { (uint16_t)h(w[1]), (uint16_t)h(w[2]), (uint8_t)h(w[3]), false, false, false, 0 };
+ 			uint8_t e[P25_CP_CONV_LEN];
+ 			p25_conv_encode(&c, e);
+ 			CHECK(unhex(w[4], b, sizeof b) == P25_CP_CONV_LEN && memcmp(e, b, P25_CP_CONV_LEN) == 0);
+@@ -168,11 +168,18 @@
+ 
+ static void test_conv_load(void)
+ {
++	uint8_t raw_adp[P25_CP_CONV_LEN] = { 0, 0, 0, 0, 0, 5, 0x34, 0x12 };
++	p25_conv_t adp;
++	p25_conv_decode(raw_adp, sizeof raw_adp, &adp);
++	CHECK(adp.adp && !adp.aes && !adp.des && adp.kid == 0x1234);
++	uint8_t encoded_adp[P25_CP_CONV_LEN];
++	p25_conv_encode(&adp, encoded_adp);
++	CHECK(!memcmp(encoded_adp, raw_adp, sizeof raw_adp));
+ 	fresh();
+ 	CHECK(codeplug_set_dmr_id(1234567));
+ 	channel_t c = make("P25 Ops", 453100000, 458100000);
+ 	CHECK(codeplug_set_channel(10, &c));
+-	p25_conv_t pc = { 0x34, 0x293, P25_SQUELCH_SELECTIVE, false, false, 0 };
++	p25_conv_t pc = { 0x34, 0x293, P25_SQUELCH_SELECTIVE, false, false, false, 0 };
+ 	uint8_t blk[P25_CP_CONV_LEN];
+ 	p25_conv_encode(&pc, blk);
+ 	codeplug_tag_t t = { .kind = CODEPLUG_KIND_P25, .system = CODEPLUG_SYSTEM_NONE, .flags = CODEPLUG_TAG_TX };
+@@ -235,7 +242,7 @@
+ 	c.mode = RADIO_MODE_P25;	// as the radio core runs it
+ 	c.rx_only = false;
+ 	c.contact = 0;
+-	p25_conv_t pc = { 0x2A0, 0x2A1, P25_SQUELCH_SELECTIVE, false, false, 0 };
++	p25_conv_t pc = { 0x2A0, 0x2A1, P25_SQUELCH_SELECTIVE, false, false, false, 0 };
+ 	// Over a plain channel with a stale tag of another kind at the number: the tag is replaced
+ 	channel_t old = make("Old", 453100000, 453100000);
+ 	CHECK(codeplug_set_channel(30, &old));
+@@ -277,7 +284,7 @@
+ 	strcpy(r.name, "Kept");
+ 	r.rx_only = false;
+ 	r.mode = RADIO_MODE_P25;
+-	p25_conv_t ed = { 0x123, 0x124, P25_SQUELCH_NORMAL, false, false, 0 };
++	p25_conv_t ed = { 0x123, 0x124, P25_SQUELCH_NORMAL, false, false, false, 0 };
+ 	CHECK(p25_conv_save(33, &r, &ed));
+ 	CHECK(codeplug_channel(33, &r) && r.kind == CODEPLUG_KIND_P25 && r.system == 2 && !r.rx_only &&
+ 	      r.mode == RADIO_MODE_DMR && strcmp(r.name, "Kept") == 0);
+diff --git a/tests/host/p25EngineTest.c b/tests/host/p25EngineTest.c
+--- a/tests/host/p25EngineTest.c
++++ b/tests/host/p25EngineTest.c
+@@ -587,6 +587,97 @@
+ }
+ #endif
+ 
++#if CONFIG_P25_ADP
++static void testAdp(void)
++{
++	static const uint8_t key[P25_ADP_KEY_BYTES] = { 0x01, 0x23, 0x45, 0x67, 0x89 };
++	static const uint8_t iv[P25_MI_CIPHER_BYTES] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
++	// Independent OpenSSL RC4_set_key (13 bytes), zero input, offsets 267/357 and 368/458.
++	static const uint8_t expected[2][2][P25_IMBE_BYTES] = {
++		{ { 0x79, 0x8F, 0x85, 0x6F, 0x4C, 0x4E, 0x4A, 0xD6, 0x2C, 0xC9, 0x80 },
++		  { 0xC4, 0x8C, 0x29, 0xA7, 0x72, 0x2E, 0x75, 0x81, 0x49, 0x58, 0x4C } },
++		{ { 0x10, 0xF2, 0x5E, 0xCC, 0x23, 0x28, 0xE8, 0x21, 0x17, 0x10, 0x2F },
++		  { 0x6B, 0xBA, 0x46, 0xD0, 0xEF, 0x96, 0xDD, 0xAE, 0x72, 0x42, 0x84 } }
++	};
++	const p25_lc_t lc = { .lcf = P25_LCF_GROUP, .tgid = 77 };
++	static const uint8_t zero[P25_IMBE_BYTES];
++	uint8_t hdu[P25_HDR_BYTES], es[P25_ES_BYTES], imbe[P25_IMBE_BYTES], mi[P25_MI_CIPHER_BYTES];
++	p25_call_tx_t call;
++	uint16_t first;
++
++	p25_call_tx_begin_enc(&call, 0x293, &lc, P25_SS_UNKNOWN, key, 0x4321, P25_ALGID_ADP, iv);
++	CHECK(p25_hdu_get(call.unit, hdu) == 0 && memcmp(hdu, iv, sizeof iv) == 0 && hdu[8] == 0 &&
++	      hdu[10] == P25_ALGID_ADP && hdu[11] == 0x43 && hdu[12] == 0x21, "ADP header");
++	p25_call_tx_sent(&call, p25_call_tx_ready(&call, &first));
++	for (unsigned ldu = 0; ldu < 2; ldu++) {
++		for (unsigned n = 0; n < P25_VOICE_FRAMES; n++)
++			p25_call_tx_voice(&call, zero);
++		for (unsigned n = 0; n < P25_VOICE_FRAMES; n += P25_VOICE_FRAMES - 1) {
++			CHECK(p25_ldu_voice_get(call.unit, n, imbe) == 0 &&
++			      memcmp(imbe, expected[ldu][n != 0], sizeof imbe) == 0,
++			      "ADP on-air vector LDU%u frame %u", ldu + 1, n);
++		}
++		if (ldu == 0) {
++			uint8_t link[P25_LC_BYTES];
++			CHECK(p25_ldu_lc_get(call.unit, link) == 0 && (link[2] & P25_SERVICE_ENCRYPTED), "ADP link control protection flag");
++			p25_call_tx_sent(&call, p25_call_tx_ready(&call, &first));
++		}
++	}
++	memcpy(mi, iv, sizeof mi);
++	p25_aes_mi_next(mi);
++	CHECK(p25_ldu_es_get(call.unit, es) == 0 && memcmp(es, mi, sizeof mi) == 0 && es[8] == 0 &&
++	      es[9] == P25_ALGID_ADP && es[10] == 0x43 && es[11] == 0x21, "ADP LDU2 announces next MI and key");
++
++	p25_engine_cfg_t tx = {
++		.rx_nac = 0x293, .tx_nac = 0x293, .unit_id = 1001, .silence = silence, .tx_lc = lc,
++		.enc_key = key, .enc_alg = P25_ALGID_ADP, .enc_kid = 5, .enc_tx = true,
++	};
++	p25_engine_cfg_t rx = tx;
++	rx.enc_tx = false;
++	begin(0, &tx, &hooks_aes);
++	begin(1, &rx, &hooks);
++	over(100, 0, 0);
++	CHECK(r[1].call.algid == P25_ALGID_ADP && r[1].call.decrypt &&
++	      r[1].nvoice >= 90 && heard_in_order() == r[0].enc_made, "ADP loopback across superframes");
++
++	// Join after the HDU. A valid LDU2 arms the next superframe.
++	begin(0, &tx, &hooks_aes);
++	begin(1, &rx, &hooks);
++	CHECK(p25_engine_tx_prepare(&r[0].e), "ADP late entry: prepare");
++	prov[0].keyed = true;
++	CHECK(p25_engine_tx_go(&r[0].e), "ADP late entry: go");
++	for (unsigned tick = 0; tick < 110; tick++) {
++		if (tick == 30) begin(1, &rx, &hooks);
++		if (tick < 90) encode(&r[0], (uint8_t)(1 + (tick & 1)));
++		if (tick == 90) p25_engine_tx_stop(&r[0].e);
++		step(0);
++		step(1);
++	}
++	CHECK(r[1].call.late && r[1].call.decrypt && r[1].nvoice >= 40, "ADP late entry acquires the next MI");
++	uint16_t matched = 0;
++	for (uint16_t i = 0; i < r[1].nvoice; i++) {
++		for (uint16_t k = 0; k < r[0].enc_made; k++) {
++			if (!voice_memcmp(r[1].voice[i], r[0].enc[k], P25_IMBE_BYTES)) {
++				matched++;
++				break;
++			}
++		}
++	}
++	CHECK(matched >= 40, "ADP late entry recovers transmitted frames");
++
++	rx.enc_alg = P25_ALGID_AES256;
++	rx.enc_key = keyA;
++	begin(0, &tx, &hooks_aes);
++	begin(1, &rx, &hooks);
++	over(30, 0, 0);
++	CHECK(r[1].starts == 0 && r[1].nvoice == 0, "ADP stays muted against an AES key with the same key ID");
++	tx.enc_key = NULL;
++	begin(0, &tx, &hooks_aes);
++	CHECK(!p25_engine_tx_prepare(&r[0].e), "ADP with no key refuses PTT");
++}
++#endif
++
++
+ static void testDesDisabled(void)
+ {
+ #if !CONFIG_P25_DES
+@@ -611,6 +702,9 @@
+ 	testCall();
+ 	testSquelch();
+ 	testDesDisabled();
++#if CONFIG_P25_ADP
++	testAdp();
++#endif
+ #if CONFIG_P25_DES
+ 	testDes();
+ #endif
