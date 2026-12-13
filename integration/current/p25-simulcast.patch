@@ -1,0 +1,196 @@
+diff --git a/core/air/air_softmodem.c b/core/air/air_softmodem.c
+index 21b5622..cf13460 100644
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -138,6 +138,7 @@ void air_softmodem_rx_reset(air_softmodem_t *m)
+ 	m->sub = 0;
+ 	m->scale = (uint16_t)((AIR_SOFT_OUTER / 3) * 256 / LINE_LVL);
+ 	m->off = 0;
++	m->eq_prev = m->eq_next = 0;
+ 	m->since_sync = 0xFFFF;
+ 	m->sync_wait = 0;
+ 	m->gap = true;
+@@ -242,6 +243,39 @@ static void flush(air_softmodem_t *m)
+ 
+ // The symbol whose center is due samples back leaves the line. t_us: the time of the input sample in hand, less the
+ // filters' delay
++// A bounded feed-forward equalizer for delayed copies on P25 discriminator
++// audio. Train only on the known sync, never on decisions or voice data.
++// Correlate the residual with adjacent ideal symbols, then check the actual
++// filtered samples. Errors are in sixteenths of a line unit.
++static bool equalize(const air_softmodem_t *m, const air_sync_t *s, unsigned first,
++		     int8_t *prev, int8_t *next)
++{
++	int32_t a = 0, b = 0, level = m->cand_lvl / 16, off = m->cand_off / 16;
++	if (!(s->flags & AIR_SYNC_EQUALIZE) || s->nsyms != 24 || m->cand_q < 52)
++		return false;
++	for (unsigned i = 1; i < 23; ++i) {
++		int32_t err = line_back(m, first - i * SPS) * 16 - off - level * air_sym_level(air_sym_get(s->syms, i));
++		a += err * air_sym_level(air_sym_get(s->syms, i - 1));
++		b += err * air_sym_level(air_sym_get(s->syms, i + 1));
++	}
++	a = fxp_clamp(a * 128 / (22 * 9 * level), -48, 48);
++	b = fxp_clamp(b * 128 / (22 * 9 * level), -48, 48);
++	uint32_t before = 0, after = 0;
++	for (unsigned i = 1; i < 23; ++i) {
++		unsigned k = first - i * SPS;
++		int32_t err = line_back(m, k) * 16 - off - level * air_sym_level(air_sym_get(s->syms, i));
++		before += (uint32_t)(err * err);
++		err -= (a * (line_back(m, k + SPS) * 16 - off) + b * (line_back(m, k - SPS) * 16 - off)) / 128;
++		after += (uint32_t)(err * err);
++	}
++	// Demand a substantial improvement and the normal RMS limit after filtering.
++	if (after >= before - before / 4 || after > (uint32_t)(22 * level * level * Q_MAX) / 256u)
++		return false;
++	*prev = (int8_t)a;
++	*next = (int8_t)b;
++	return true;
++}
++
+ static void emit(air_softmodem_t *m, uint32_t t_us)
+ {
+ 	int32_t x = line_back(m, m->due) * 16, v;
+@@ -252,6 +286,9 @@ static void emit(air_softmodem_t *m, uint32_t t_us)
+ 		x += m->sub * (line_back(m, m->due - 1u) - line_back(m, m->due));
+ 	else if (m->sub < 0)
+ 		x -= m->sub * (line_back(m, m->due + 1u) - line_back(m, m->due));
++	if (m->eq_prev || m->eq_next)
++		x -= (m->eq_prev * (16 * line_back(m, m->due + SPS) - m->off / 16) +
++		      m->eq_next * (16 * line_back(m, m->due - SPS) - m->off / 16)) / 128;
+ 	v = ((x - m->off / 16) * (int32_t)m->scale) / 4096;
+ 	if (v > 127)
+ 		v = 127;
+@@ -294,6 +331,13 @@ static void commit(air_softmodem_t *m, uint8_t back, uint16_t q_next)
+ 	uint8_t first = (uint8_t)(back + (s->nsyms - 1) * SPS), d;
+ 	int8_t sub = 0;
+ 
++	int8_t prev = 0, next = 0;
++	if (!equalize(m, s, first, &prev, &next) && m->cand_q > Q_MAX && (s->flags & AIR_SYNC_EQUALIZE)) {
++		m->cand_q = Q_NONE;
++		return;
++	}
++	m->eq_prev = prev;
++	m->eq_next = next;
+ 	// The level far from nominal (a tap of unknown or wrong scale): bring the line and the gain to it, so the
+ 	// samples keep their resolution and their headroom
+ 	if (lvl < LVL_NOM * 4 / 5 || lvl > LVL_NOM * 5 / 4) {
+@@ -465,6 +509,8 @@ static void filtered(air_softmodem_t *m, int32_t v, uint32_t t_us)
+ 	unsigned valid = eligible(m);
+ 	if (!m->hold && valid && (m->cand_q != Q_NONE || gate(m, valid, steps))) {
+ 		q = search(m, valid, 0, &which, &lvl, &off);
++		if (q <= 320 && (m->p->sync[which].flags & AIR_SYNC_EQUALIZE))
++			q_max = 320; // candidate only, commit() checks the equalized fit
+ 		if (!m->fitted && q <= q_max) {
+ 			uint8_t w;
+ 			int16_t l, o;
+@@ -501,8 +547,10 @@ static void filtered(air_softmodem_t *m, int32_t v, uint32_t t_us)
+ 		m->due = (uint8_t)(m->due - SPS);
+ 	}
+ 	// A lock ends when the syncs stop coming: the averages follow the input again
+-	if (m->locked && m->since_sync > (sync_spacing(m->p) ? 2u * sync_spacing(m->p) : 4800u) + 2 * AIR_SYNC_SYMS_MAX)
++	if (m->locked && m->since_sync > (sync_spacing(m->p) ? 2u * sync_spacing(m->p) : 4800u) + 2 * AIR_SYNC_SYMS_MAX) {
+ 		m->locked = false;
++		m->eq_prev = m->eq_next = 0;
++	}
+ }
+ 
+ void air_softmodem_rx(air_softmodem_t *m, const int16_t *samples, uint16_t n, uint32_t t_us)
+diff --git a/core/air/air_softmodem.h b/core/air/air_softmodem.h
+index 1e66ac2..7f15771 100644
+--- a/core/air/air_softmodem.h
++++ b/core/air/air_softmodem.h
+@@ -46,6 +46,7 @@ typedef struct {
+ 	bool locked;				// a sync set the timing and levels not long ago: the averages hold
+ 	int16_t in[2 * AIR_SOFTMODEM_TAPS];	// the newest input samples, each written twice, TAPS apart: the last TAPS
+ 	uint8_t in_at;				// are always one run, in[in_at + 1] the oldest
++	int8_t eq_prev;			// postcursor cancellation, Q7 (in alignment padding)
+ 	uint16_t step, den;			// input samples per filtered sample, as a fraction
+ 	uint16_t pos;				// the next filtered sample's place between two input samples, in 1/den
+ 	uint16_t ph_r;				// pos x phases / den, kept without a divide: its remainder ...
+@@ -67,6 +68,7 @@ typedef struct {
+ 	uint16_t gate_mask[AIR_SYNCS_MAX];	// ... and which bits are steps of four levels or more (0: no gate)
+ 	uint8_t valid;				// bit i: pattern i can be fitted (its length, more than one level)
+ 	// The sync search: the best fit so far of the peak being climbed
++	int8_t eq_next;			// precursor cancellation, Q7
+ 	uint16_t cand_q, cand_prev_q, last_q;	// fit errors (0xFFFF none): the candidate's, the sample's before it
+ 	int16_t cand_lvl, cand_off;		// x 256
+ 	uint8_t cand_sync;
+diff --git a/core/p25/p25_rx.c b/core/p25/p25_rx.c
+index 18caba1..1f68b2e 100644
+--- a/core/p25/p25_rx.c
++++ b/core/p25/p25_rx.c
+@@ -138,6 +138,7 @@ const air_mode_t p25_air_mode = {
+ 		.sync = { {
+ 			.id = 0,
+ 			.nsyms = 24,
++			.flags = AIR_SYNC_EQUALIZE,	// default simulcast echo mitigation on discriminator taps
+ 			.max_errs = 4,
+ 			.frame_at = 0,
+ 			.syms = { 0x55, 0x75, 0xF5, 0xFF, 0x77, 0xFF },	// 8.3
+diff --git a/hal/hal_air.h b/hal/hal_air.h
+index 455f9bf..72eac99 100644
+--- a/hal/hal_air.h
++++ b/hal/hal_air.h
+@@ -25,6 +25,7 @@ typedef enum { AIR_TIMING_CONTINUOUS, AIR_TIMING_TDMA } air_timing_t;
+ // Recurs exactly every sync_any_syms symbols while on air (a short pattern that payload imitates often): while a
+ // receiver holds a lock it takes this pattern only there, or two spacings on (one missed)
+ #define AIR_SYNC_PERIODIC	0x02
++#define AIR_SYNC_EQUALIZE	0x04	// train a short RX equalizer on a full outer-level sync
+ 
+ // One fixed pattern a mode puts on air. A provider with a correlator of its own takes the first ones it can use (a
+ // modem chip: 24 symbols, all outer, not START_ONLY), as many as it holds, so a mode lists its patterns most useful
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 36e57b0..0fa7077 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -909,10 +909,50 @@ static void testWiresXDownlink(void)
+ 	}
+ }
+ 
++// Exercise real tap resampling, sync, timing and decisions with a delayed
++// discriminator component. This models linear ISI, not coherent RF combining.
++static void testSimulcast(void)
++{
++	air_profile_t p = p25_air_mode.profile;
++	air_softmodem_t m;
++	CHECK(p.sync[0].flags & AIR_SYNC_EQUALIZE, "P25 equalizer default");
++	air_stream(&p, 0, 2600, 100, 864);
++	for (unsigned d = 36; d <= 52; d += 4) {
++		modulate(&p, 0);
++		for (unsigned i = wave_n; i-- > d;)
++			wave[i] += 0.32 * wave[i - d];
++		unsigned errors[2] = {0}, locks[2] = {0}, compared[2] = {0};
++		for (unsigned phase = 0; phase < FS / 8000; phase++) {
++			sample_tap(8000, phase, 3600, 2000, 0, 0);
++			for (unsigned j = 0; j < 2; j++) {
++				p.sync[0].flags = j ? AIR_SYNC_EQUALIZE : 0;
++				CHECK(air_softmodem_rx_open(&m, &p, 8000, 2000, on_chunk, NULL), "open");
++				out_reset();
++				feed(&m, 8000, 0, tap_n, 256);
++				uint32_t errs, count;
++				double rms;
++				compare(&p, 100, 864, &errs, &count, &rms);
++				locks[j] += out_nsync;
++				errors[j] += errs;
++				compared[j] += count;
++				air_softmodem_rx_reset(&m);
++				CHECK(!m.eq_prev && !m.eq_next, "clear equalizer on retune");
++			}
++		}
++		CHECK(locks[1] >= locks[0] && compared[1] >= compared[0], "no lost syncs at delay %u", d);
++		CHECK(compared[1] > 60000 && errors[1] < compared[1] / 100, "echo recovery at delay %u", d);
++		if (compared[0])
++			CHECK(errors[1] < errors[0], "fewer errors at delay %u", d);
++		printf("  P25 echo %u: syncs %u -> %u, symbol errors %u/%u -> %u/%u\n",
++		       d, locks[0], locks[1], errors[0], compared[0], errors[1], compared[1]);
++	}
++}
++
+ int main(void)
+ {
+ 	testFit();
+ 	testClean();
++	testSimulcast();
+ 	testLevels();
+ 	testNoise();
+ 	testGate();

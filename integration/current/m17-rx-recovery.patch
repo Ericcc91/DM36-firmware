@@ -1,0 +1,224 @@
+diff --git a/core/air/air_softmodem.c b/core/air/air_softmodem.c
+index e10d3ba..21b5622 100644
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The soft modem's receiver (air_softmodem.h, docs/spec/air-interface.md 6).
+ //
+ // Input samples -> minus the tap's offset -> polyphase interpolator to five samples per symbol -> integrate and
+@@ -337,24 +338,39 @@ static void commit(air_softmodem_t *m, uint8_t back, uint16_t q_next)
+ 
+ // Fit the symbol-spaced samples that end `back` samples before the line's newest to every pattern; returns the
+ // least error (past Q_MAX too: the sides of a peak place its bottom), Q_NONE when no pattern's slope is there
+-static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which, int16_t *lvl, int16_t *off)
++// Avoid even loading the sample window for periodic syncs outside their timing window.
++// Keep start-only patterns eligible, so a new transmission can reacquire immediately.
++static unsigned eligible(const air_softmodem_t *m)
++{
++	int32_t sp = sync_spacing(m->p), since = m->since_sync;
++	if (!m->locked || !sp || (since >= sp - 2 && since <= sp + 2) ||
++	    (since >= 2 * sp - 2 && since <= 2 * sp + 2))
++		return m->valid;
++	unsigned mask = m->valid;
++	for (unsigned i = 0; mask >> i; i++)
++		if (m->p->sync[i].flags & AIR_SYNC_PERIODIC)
++			mask &= ~(1u << i);
++	return mask;
++}
++
++static uint16_t search(const air_softmodem_t *m, unsigned valid, unsigned back, uint8_t *which, int16_t *lvl, int16_t *off)
+ {
+ 	int8_t x[AIR_SYNC_SYMS_MAX];
+ 	const air_profile_t *p = m->p;
+ 	int32_t lvl_min = m->gain_known ? LVL_MIN_KNOWN : LVL_MIN_TRACKED;
+ 	int32_t sx = 0, sxx = 0;
+ 	uint16_t best = Q_NONE;
+-	unsigned summed = 0, squared = 0, valid = m->valid;
++	unsigned summed = 0, squared = 0;
+ 	int at = (int)m->line_at - 1 - (int)back;
+-	// AIR_SYNC_PERIODIC patterns while locked: only a sync spacing (or two) after the last sync, within two symbols
+-	int32_t sp = sync_spacing(p), since = m->since_sync;
+-	bool periodic_due = !m->locked || !sp || (since >= sp - 2 && since <= sp + 2) ||
+-			    (since >= 2 * sp - 2 && since <= 2 * sp + 2);
+ 
+ 	// x[k]: the sample k symbols back
+ 	if (at < 0)
+ 		at += LINE;
+-	for (unsigned k = 0; k < AIR_SYNC_SYMS_MAX; k++) {
++	unsigned needed = 0;
++	for (unsigned i = 0; valid >> i; i++)
++		if ((valid & (1u << i)) && p->sync[i].nsyms > needed)
++			needed = p->sync[i].nsyms;
++	for (unsigned k = 0; k < needed; k++) {
+ 		x[k] = m->line[at];
+ 		at -= SPS;
+ 		if (at < 0)
+@@ -365,7 +381,7 @@ static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which,
+ 		int32_t n = s->nsyms, sxe = 0, s1 = 0, s2 = 0, det, num, a, b, r, a2;
+ 		uint32_t q;
+ 
+-		if (!(valid >> i & 1) || ((s->flags & AIR_SYNC_PERIODIC) && !periodic_due))
++		if (!(valid >> i & 1))
+ 			continue;
+ 		if (summed != s->nsyms) {
+ 			sx = 0;
+@@ -413,9 +429,9 @@ static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which,
+ }
+ 
+ // Can a pattern end at the newest sample: all its large steps there but one (steps: the sample's phase's bits)
+-static bool gate(const air_softmodem_t *m, unsigned steps)
++static bool gate(const air_softmodem_t *m, unsigned valid, unsigned steps)
+ {
+-	for (unsigned i = 0, valid = m->valid; valid; i++, valid >>= 1) {
++	for (unsigned i = 0; valid; i++, valid >>= 1) {
+ 		unsigned v = (steps ^ m->gate_up[i]) & m->gate_mask[i];
+ 
+ 		if ((valid & 1) && !(v & (v - 1)))
+@@ -446,13 +462,14 @@ static void filtered(air_softmodem_t *m, int32_t v, uint32_t t_us)
+ 	m->due++;
+ 	// The fit, where it can matter: on a peak being climbed, and where the gate lets a pattern through. A peak's
+ 	// near side is the sample before, fitted now if it was not then
+-	if (!m->hold && (m->cand_q != Q_NONE || gate(m, steps))) {
+-		q = search(m, 0, &which, &lvl, &off);
++	unsigned valid = eligible(m);
++	if (!m->hold && valid && (m->cand_q != Q_NONE || gate(m, valid, steps))) {
++		q = search(m, valid, 0, &which, &lvl, &off);
+ 		if (!m->fitted && q <= q_max) {
+ 			uint8_t w;
+ 			int16_t l, o;
+ 
+-			m->last_q = search(m, 1, &w, &l, &o);
++			m->last_q = search(m, valid, 1, &w, &l, &o);
+ 		}
+ 		m->fitted = true;
+ 	} else {
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+index 845503d..e761a01 100644
+--- a/core/m17/m17_voice.c
++++ b/core/m17/m17_voice.c
+@@ -136,6 +136,7 @@ static const m17_engine_hooks_t hooks = { rx_start, rx_voice, rx_end, tx_voice }
+ static uint32_t (*now_fn)(void);
+ static uint32_t codec_lag_us;
+ static bool rx_slow, tx_slow;
++static int16_t last_rx;
+ 
+ static uint32_t clock_us(void)
+ {
+@@ -188,10 +189,6 @@ static void rx_block(struct CODEC2 *c, int16_t *spk)
+ 		codec_lag_us = 0;
+ 		STORE(rx_slow, false);
+ 	}
+-	if (LOAD(rx_slow)) {
+-		silence(spk);
+-		return;
+-	}
+ 	uint8_t t = rx_tail, h = LOAD(rx_head);
+ 	while (t != h && rxq_seq[t & (M17_VOICE_QUEUE - 1)] != cb_seq)
+ 		t++;
+@@ -221,6 +218,10 @@ static void rx_block(struct CODEC2 *c, int16_t *spk)
+ 		return;
+ 	}
+ 	if (queued == 0) {
++		if (LOAD(rx_slow)) {
++			codec_lag_us = 0;
++			STORE(rx_slow, false);
++		}
+ 		if (ended) {
+ 			cb_live = cb_playing = false;
+ 			speaker(false);
+@@ -230,14 +231,23 @@ static void rx_block(struct CODEC2 *c, int16_t *spk)
+ 		silence(spk);
+ 		return;
+ 	}
++	// A late decode already produced valid samples. Give the next PCM period back
++	// to the scheduler and drop just that queued block, then retry in this call.
++	if (LOAD(rx_slow)) {
++		STORE(rx_tail, (uint8_t)(t + 1));
++		STORE(rx_slow, false);
++		codec_lag_us = 0;
++		for (int i = 0; i < 16; i++)
++			spk[i] = (int16_t)(last_rx * (15 - i) / 16);
++		memset(spk + 16, 0, (AUDIO_BLOCK_SAMPLES - 16) * sizeof *spk);
++		return;
++	}
+ 	uint32_t t0 = clock_us();
+ 	codec2_decode(c, spk, rxq[t & (M17_VOICE_QUEUE - 1)]);
+ 	STORE(rx_tail, (uint8_t)(t + 1));
+ 	if (!on_time(&stats.dec_us, &stats.dec_us_max, t0)) {
++		last_rx = spk[AUDIO_BLOCK_SAMPLES - 1];
+ 		STORE(rx_slow, true);
+-		speaker(false);
+-		silence(spk);
+-		return;
+ 	}
+ 	stats.rx_frames++;
+ }
+diff --git a/docs/spec/m17.md b/docs/spec/m17.md
+index 06963ad..48787ef 100644
+--- a/docs/spec/m17.md
++++ b/docs/spec/m17.md
+@@ -144,7 +144,7 @@ frame; playback starts with four frames queued. With no encoder frame ready the
+ | Stack | Codec 2 runs on its own 24 KB reserve: 7.9 KB used on a 64-bit host with the high-fidelity decoder, 2.9 KB with the spectral synthesis decoder, which uses the shared fixed-point real FFT on a scratch spectrum per 10 ms subframe. |
+ | CPU | The fixed TX encoder emits the standard 64-bit Codec 2 3200 frame. RX unpacks both voicing flags, pitch, energy and differential LSPs and interpolates the first subframe; one of the two decoders in 6.1 makes the PCM. Neither has software-floating-point math in its decode loop. PCM is not bit-exact with the reference synthesis. |
+ | Missing TX audio | After five consecutive 40 ms filler frames, the radio restarts PCM capture once during the call. Ten consecutive missing frames or a failed capture restart cuts TX. Encoded quiet microphone blocks count as valid input. |
+-| Too slow | Codec 2 blocks budget 18 ms against the 20 ms PCM cadence. Faster blocks repay accumulated lag. At 20 ms of lag, RX mutes the current call and TX cuts and unkeys with `TXDENY_CPU` ("CPU too slow for voice"). The next call can retry. The chips and TX screens show the maximum encode and decode times. |
++| Too slow | Codec 2 blocks budget 18 ms against the 20 ms PCM cadence. Faster blocks repay accumulated lag. At 20 ms of lag, RX skips one queued block and resumes in the same call and TX cuts and unkeys with `TXDENY_CPU` ("CPU too slow for voice"). The next call can retry. The chips and TX screens show the maximum encode and decode times. |
+ 
+ ### 6.1 Codec 2 decoders
+ 
+@@ -174,7 +174,7 @@ either way. The spectral synthesis decoder remains for a build short of flash or
+ | Test | Covers |
+ |---|---|
+ | `tests/host/m17Test.c` | the specification's CRC vectors and address example; LSF and stream frames through the FEC with symbol errors, hard and soft; LICH late entry; EoT; noise; two engines on made-up providers (a call, late entry, CAN squelch, digital monitor, a slow encoder, an abort); a call through the soft modem at RRC 0.5 and 0.2 with noise |
+-| `tests/host/m17VoiceTest.c` | Codec 2 in its arena and alternate stack; synthetic voice encoded to stream frames and decoded at about the same level; 120 Hz pitch/voicing fields; silence; reference Codec 2 payloads, no floating-point/libm dependency in the fixed codec objects; the unchanged slow-codec cutoff. `m17VoiceTest` with the high-fidelity decoder, `m17VoiceTestUp` with the spectral synthesis decoder |
++| `tests/host/m17VoiceTest.c` | Codec 2 in its arena and alternate stack; synthetic voice encoded to stream frames and decoded at about the same level; 120 Hz pitch/voicing fields; silence; reference Codec 2 payloads, no floating-point/libm dependency in the fixed codec objects; same-call RX recovery and the TX deadline cutoff. `m17VoiceTest` with the high-fidelity decoder, `m17VoiceTestUp` with the spectral synthesis decoder |
+ | `tests/host/codec2HifiDecTest.c` | the high-fidelity decoder against the floating-point one (core/codec2 built a third time, without `CODEC2_FIXED_3200`), frame by frame on the same bits with the same random phases (`codec2_srand`): synthetic voices (pitch 85 to 300 Hz, moving formants, fricative noise, silence, a loud vowel) through the reference encoder: SNR median 56 dB, 10th percentile 53 dB, log-spectral distance 0.06 dB mean (pass: 45 dB, 35 dB, 0.3 dB); 1024 random frames: SNR median 52 dB, 10th percentile 43 dB, 0.10 dB mean (pass: 40, 30, 0.3); near-silent frames within 3 LSB rms; the engine's silence frame; the harmonic count equal to the float computation for every Wo |
+ | `tests/host/radioCoreTest.c` (`radioCoreTestM17`, `radioCoreTestM17Up`) | a stored M17 channel through the radio core, with each decoder: PTT heard by a far engine with the channel's fields, the far radio heard, another CAN silent |
+ | `site/tests/modes.test.mjs` | the editor's kind 7 module |
+diff --git a/tests/host/m17VoiceTest.c b/tests/host/m17VoiceTest.c
+index 1f94dfd..b38cd56 100644
+--- a/tests/host/m17VoiceTest.c
++++ b/tests/host/m17VoiceTest.c
+@@ -289,27 +289,33 @@ int main(void)
+ 	m17VoiceTx(false);
+ 	m17VoicePause();
+ 
+-	// An RX overload silences only that call. A subsequent receive call can decode speech again.
++	// A missed RX deadline drops one block, then recovers without a new stream header.
+ 	uint32_t decoded = st.rx_frames;
+ 	h->rx_start(&call, NULL);
++	bool late = false;
+ 	for (unsigned b = 0; b < 16; b++) {
+ 		if (b % 2 == 0)
+ 			h->rx_voice(frames[(b / 2) % nf], NULL);
+ 		m17VoiceAudioBlock(mic, spk, NULL);
++		if (m17VoiceSlow()) {
++			late = true;
++			break;
++		}
+ 	}
+ 	m17VoiceGetStats(&st);
+-	CHECK(m17VoiceSlow() && !m17VoiceTxSlow() && st.rx_frames == decoded + 3);
+-	CHECK(rms(spk, AUDIO_BLOCK_SAMPLES) == 0);
+-	h->rx_end(NULL);
++	CHECK(late && !m17VoiceTxSlow() && st.rx_frames == decoded + 4);
+ 	test_step = 10000;
+-	h->rx_start(&call, NULL);
++	m17VoiceAudioBlock(mic, spk, NULL);
++	m17VoiceGetStats(&st);
++	CHECK(!m17VoiceSlow() && st.rx_frames == decoded + 4 && rms(spk + 16, AUDIO_BLOCK_SAMPLES - 16) == 0);
+ 	for (unsigned b = 0; b < 16; b++) {
+ 		if (b % 2 == 0)
+ 			h->rx_voice(frames[(b / 2) % nf], NULL);
+ 		m17VoiceAudioBlock(mic, spk, NULL);
+ 	}
+ 	m17VoiceGetStats(&st);
+-	CHECK(!m17VoiceSlow() && st.rx_frames > decoded + 3 && rms(spk, AUDIO_BLOCK_SAMPLES) > 0);
++	CHECK(!m17VoiceSlow() && st.rx_frames > decoded + 4 && rms(spk, AUDIO_BLOCK_SAMPLES) > 0);
++	h->rx_end(NULL);
+ 	printf("m17 voice: codec ran %u times on its own stack, %zu of %u bytes used\n", runs, alt_used(),
+ 	       (unsigned)M17_VOICE_STACK);
+ 	CHECK(runs > 600 && alt_used() < sizeof(alt_stack) - 2048);

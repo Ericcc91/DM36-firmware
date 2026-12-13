@@ -1,0 +1,132 @@
+diff --git a/core/p25p2/p2_pcm.c b/core/p25p2/p2_pcm.c
+index 5e0b237..cedc6de 100644
+--- a/core/p25p2/p2_pcm.c
++++ b/core/p25p2/p2_pcm.c
+@@ -177,24 +177,7 @@ static void search_symbol(p2_pcm *p, unsigned tick)
+         int32_t bias, gain;
+         sync_fit(phase, p->head, P2_S_ISCH, &bias, &gain, &score);
+         if (!score) continue;
+-        uint16_t span = (uint16_t)(p->symbols - phase->last);
+-        // S-ISCH comes in pairs. A gap of four bursts means one header was
+-        // lost and the new match is at the same position in the next pair.
+-        bool contiguous = span == (phase->next_short ? P2_BURST_DIBITS : 3u * P2_BURST_DIBITS);
+-        bool missed_one = span == 4u * P2_BURST_DIBITS;
+-        if (phase->matches && phase->inverted == (gain < 0) && (contiguous || missed_one)) {
+-            phase->matches++;
+-            phase->score += score;
+-            if (contiguous)
+-                phase->next_short = !phase->next_short;
+-        } else {
+-            phase->matches = 1;
+-            phase->score = score;
+-            phase->next_short = true;
+-        }
+-        phase->last = p->symbols;
+-        phase->inverted = gain < 0;
+-        if (phase->matches == 4 && phase->score > score_best) {
++        if (p2_pcm_candidate(phase, p->symbols, gain < 0, (uint16_t)score) && phase->score > score_best) {
+             best = k;
+             score_best = phase->score;
+             best_bias = bias;
+diff --git a/core/p25p2/p2_pcm.h b/core/p25p2/p2_pcm.h
+index c9d8ea5..19cf76e 100644
+--- a/core/p25p2/p2_pcm.h
++++ b/core/p25p2/p2_pcm.h
+@@ -11,8 +11,41 @@ typedef struct {
+     uint8_t matches;
+     bool inverted : 1;
+     bool next_short : 1;
++    bool spacing_known : 1;
+ } p2_pcm_phase;
+ 
++/* A receiver can enter on either S-ISCH in a pair. Only the first
++ * consecutive match determines which spacing must come next. A missed
++ * header preserves that position, but cannot qualify for fast lock. */
++static inline bool p2_pcm_candidate(p2_pcm_phase *phase, uint16_t now, bool inverted, uint16_t score)
++{
++    uint16_t span = (uint16_t)(now - phase->last);
++    bool one = span == P2_BURST_DIBITS;
++    bool three = span == 3u * P2_BURST_DIBITS;
++    bool consecutive = (one || three) && (!phase->spacing_known || one == phase->next_short);
++    bool missed = span == 4u * P2_BURST_DIBITS;
++    if (phase->matches && phase->inverted == inverted && (consecutive || missed)) {
++        if (phase->matches < 4) {
++            phase->matches++;
++            phase->score += score;
++        }
++        if (consecutive) {
++            phase->spacing_known = true;
++            phase->next_short = three;
++        }
++    } else {
++        phase->matches = 1;
++        phase->score = score;
++        phase->spacing_known = false;
++    }
++    phase->last = now;
++    phase->inverted = inverted;
++    // Fast acquisition still passes the hard sync check and the normal
++    // slot, group and clear voice gates. Retain four hits for weaker fits.
++    return phase->matches == 4 ||
++           (consecutive && phase->matches >= 2 && phase->score >= 900u * phase->matches);
++}
++
+ typedef struct {
+     p2_rx rx;
+     p2_pcm_phase search[16];
+diff --git a/tests/host/phase2ReceiveGateTest.c b/tests/host/phase2ReceiveGateTest.c
+index ea0964e..168c354 100644
+--- a/tests/host/phase2ReceiveGateTest.c
++++ b/tests/host/phase2ReceiveGateTest.c
+@@ -115,8 +115,31 @@ static void test_ptt(uint8_t slot)
+ 	}
+ }
+ 
++static void test_sync_entry(void)
++{
++	const unsigned b = P2_BURST_DIBITS;
++	p2_pcm_phase p = { 0 };
++	CHECK(!p2_pcm_candidate(&p, 0, false, 950));
++	CHECK(p2_pcm_candidate(&p, 3*b, false, 940)); // entered on second sync
++	CHECK(p2_pcm_candidate(&p, 4*b, false, 940));
++	CHECK(!p2_pcm_candidate(&p, 5*b, false, 970)); // incorrect next spacing
++	CHECK(!p2_pcm_candidate(&p, 6*b, true, 990));  // polarity changed
++	CHECK(!p2_pcm_candidate(&p, 7*b+1, true, 990));
++	CHECK(!p2_pcm_candidate(&p, 11*b+1, true, 990)); // skipped header
++	CHECK(p2_pcm_candidate(&p, 14*b+1, true, 990));
++	p = (p2_pcm_phase){ 0 };
++	CHECK(!p2_pcm_candidate(&p, (uint16_t)(0u-b), true, 820));
++	CHECK(!p2_pcm_candidate(&p, 0, true, 820)); // wrap
++	CHECK(!p2_pcm_candidate(&p, 3*b, true, 820));
++	CHECK(p2_pcm_candidate(&p, 4*b, true, 820));
++	p = (p2_pcm_phase){ 0 };
++	CHECK(!p2_pcm_candidate(&p, 0, true, 990));
++	CHECK(p2_pcm_candidate(&p, b, true, 990));
++}
++
+ int main(void)
+ {
++	test_sync_entry();
+ 	for (uint8_t slot = 0; slot < 2; slot++) {
+ 		test_active(slot);
+ 		test_ptt(slot);
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+index e2a8e82..9cba6dc 100644
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -110,10 +110,13 @@ static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, ui
+ 	CHECK(v->control_hz == TS_CC1 && v->control_nac == TS_NAC && v->voice_hz == TS_VOICE);
+ 	site.grant_tg = 0;
+ 	if (offset_ms) {
+-		run(1020);
++		// Early lock still has to wait for a complete clear ESS.
++		run(620);
+ 		CHECK(p2_test_receiving && v->trunk == RADIO_P25_TRUNK_VOICE && hw.rx_hz == TS_VOICE);
+ 		CHECK(!(v->flags & RADIO_P25_PLAYED));
+-		run(180);
++		run(140);
++		CHECK(v->phase2 && (v->flags & RADIO_P25_PLAYED));
++		run(440);
+ 	} else {
+ 		run(1200);
+ 	}
