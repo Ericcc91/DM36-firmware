@@ -217,19 +217,20 @@ index aa4a14c..f459392 100644
  LPCN, so the user can see which channel is missing from the plan.
  
 diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
-index 8e8d6a0..5b29405 100644
+index 8e8d6a0..6e0f171 100644
 --- a/docs/spec/radio-features.md
 +++ b/docs/spec/radio-features.md
-@@ -896,3 +896,9 @@ On the radio (`docs/testing/on-air-coverage.md`, HIL 2026-10-10): zone scan stop
- watch, the battery saver, the 1750 Hz burst and the roger beep on air; TX inhibit and the TOT warning on the radio's
- state; VOX only in silence (the `mic_level` hook is unverified); whether PCM beeps play in FM mode is still open
- (`beep.no_stream` / `beep.blocks` answer that).
-+
-+### FM sub-audio release
-+
-+With an RX tone configured, four consecutive negative hardware tone polls close audio immediately.
-+The noise hang still applies to carrier-only squelch. This uses the detector's loss of CTCSS or DCS lock.
-+The speaker path does not supply raw phase samples, so this does not classify the reverse-burst angle.
+@@ -372,8 +372,8 @@ An FM channel's byte 0x37 selects its squelch: 0 follows the radio default, 1-21
+ that returns to it clears the temporary flag. Digital channels and the VFO continue to use the radio default. An
+ always-open channel does not make a scan stop on noise alone: the scan still needs a carrier.
+ 
+-No reverse burst or tone-loss signal from the other station is acted on yet; closing early on CTCSS loss conflicts
+-with the tone debounce (8 polls) that keeps fades from chopping audio.
++A lost RX tone closes audio on the fourth consecutive miss, independently of the noise hang.
++The detector reports tone presence, so a phase change that leaves the detector locked cannot close audio early.
+ 
+ The noise squelch shortens the tail itself. It closes after `RADIO_SQL_CLOSE_POLLS` (2) polls over the close line
+ (base level threshold + `RADIO_SQL_HYST_DB`), 50 ms, but after one poll when the noise is `RADIO_SQL_FAST_CLOSE_DB` (12 dB)
 diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
 index 462d5d3..4618d38 100644
 --- a/docs/user/09-dmr.md
@@ -245,7 +246,7 @@ index 462d5d3..4618d38 100644
 +editor. Keep the decimal group numbers in contacts and RX lists. The radio maps them when subscribing and calling.
 +Leave this off for systems using raw IDs. Private contacts and the radio's own DMR ID are unchanged.
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 92d6318..4647655 100644
+index 92d6318..7882e90 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
 @@ -1721,11 +1721,11 @@ static void test_tone_squelch(void)
@@ -262,6 +263,25 @@ index 92d6318..4647655 100644
  	CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
  
  	// Tone without a carrier (noise above the threshold): closed
+@@ -1759,6 +1759,18 @@ static void test_tone_squelch(void)
+ 	CHECK(sm.view.state == RS_RX);
+ 	req(RREQ_CLEAR_TEMP, 0);
+ 
++	// CTCSS release uses the same early mute as DCS, without waiting for the carrier to disappear.
++	req(RREQ_TONE, radio_tone_arg(RADIO_TONE_RX, ((subtone_t){ TONE_CTCSS, 1000 })));
++	rx_signal(thr - 20, true);
++	poll_for(500);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	rx_signal(thr - 20, false);
++	poll_for(3 * RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
++	req(RREQ_CLEAR_TEMP, 0);
++
+ 	// A channel without an RX tone ignores the board's tone flag
+ 	req(RREQ_CH_STEP, 1);
+ 	CHECK(sm.view.channel_number == 7 && sm.view.tone_ok);
 diff --git a/tests/host/t3CodeplugTest.c b/tests/host/t3CodeplugTest.c
 index 17ee850..f1d54e8 100644
 --- a/tests/host/t3CodeplugTest.c
