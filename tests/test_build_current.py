@@ -59,6 +59,8 @@ class StandardReceiveTools(unittest.TestCase):
             expected = ('p25-phase2.patch', 'p25-phase2-rx-acquisition.patch', 'p25-phase2-follow-clock.patch',
                         'p25-phase2-sync-fade.patch', 'p25-phase2-display-test.patch') + expected + ('p25-sync-entry.patch',)
         expected += ('m17-rx-recovery.patch', 'p25-simulcast.patch')
+        if '--p25-phase2' in arguments:
+            expected += ('p25-phase2-rx-tracking.patch',)
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')

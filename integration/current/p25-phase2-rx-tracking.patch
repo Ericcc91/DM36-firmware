@@ -1,0 +1,906 @@
+diff --git a/core/air/air_softmodem.c b/core/air/air_softmodem.c
+index cf13460..4928e40 100644
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -136,7 +136,7 @@ void air_softmodem_rx_reset(air_softmodem_t *m)
+ 	m->hold = 0;
+ 	m->due = EMIT_AT - 1;
+ 	m->sub = 0;
+-	m->scale = (uint16_t)((AIR_SOFT_OUTER / 3) * 256 / LINE_LVL);
++	m->scale = (int16_t)((AIR_SOFT_OUTER / 3) * 256 / LINE_LVL);
+ 	m->off = 0;
+ 	m->eq_prev = m->eq_next = 0;
+ 	m->since_sync = 0xFFFF;
+@@ -327,7 +327,9 @@ static void emit(air_softmodem_t *m, uint32_t t_us)
+ static void commit(air_softmodem_t *m, uint8_t back, uint16_t q_next)
+ {
+ 	const air_sync_t *s = &m->p->sync[m->cand_sync];
+-	int32_t lvl = m->cand_lvl, off = m->cand_off;
++	// The signed slope fits the raw samples, including the equalizer. Adapt
++	// amplitude with its magnitude and undo polarity only at symbol output.
++	int32_t lvl = m->cand_lvl < 0 ? -m->cand_lvl : m->cand_lvl, off = m->cand_off;
+ 	uint8_t first = (uint8_t)(back + (s->nsyms - 1) * SPS), d;
+ 	int8_t sub = 0;
+ 
+@@ -353,7 +355,7 @@ static void commit(air_softmodem_t *m, uint8_t back, uint16_t q_next)
+ 		off = (off * f) / 256;
+ 		lvl = LVL_NOM;
+ 	}
+-	m->scale = (uint16_t)(((AIR_SOFT_OUTER / 3) * 65536) / lvl);
++	m->scale = (int16_t)(((AIR_SOFT_OUTER / 3) * 65536) / (m->cand_lvl < 0 ? -lvl : lvl));
+ 	m->off = (int16_t)off;
+ 	// Where between the samples the error was least: a parabola through the candidate and its two neighbors
+ 	if (m->cand_prev_q != Q_NONE && q_next != Q_NONE) {
+@@ -443,11 +445,12 @@ static uint16_t search(const air_softmodem_t *m, unsigned valid, unsigned back,
+ 		det = n * s2 - s1 * s1;
+ 		num = n * sxe - s1 * sx;
+ 		// Most samples stop here: no slope of the pattern's sign and size
+-		if (num * 256 < lvl_min * det)
++		bool reversed = num < 0 && (s->flags & AIR_SYNC_EQUALIZE);
++		if ((reversed ? -num : num) * 256 < lvl_min * det)
+ 			continue;
+ 		a = (num * 256) / det;				// level, line units x 256
+ 		b = (sx * 256 - a * s1) / n;			// offset, x 256
+-		if (a > LVL_MAX || b > OFF_MAX || b < -OFF_MAX)
++		if (a > LVL_MAX || a < -LVL_MAX || b > OFF_MAX || b < -OFF_MAX)
+ 			continue;
+ 		if (squared != s->nsyms) {
+ 			sxx = 0;
+@@ -478,8 +481,15 @@ static bool gate(const air_softmodem_t *m, unsigned valid, unsigned steps)
+ 	for (unsigned i = 0; valid; i++, valid >>= 1) {
+ 		unsigned v = (steps ^ m->gate_up[i]) & m->gate_mask[i];
+ 
+-		if ((valid & 1) && !(v & (v - 1)))
++		if (!(valid & 1))
++			continue;
++		if (!(v & (v - 1)))
+ 			return true;
++		if (m->p->sync[i].flags & AIR_SYNC_EQUALIZE) {
++			v ^= m->gate_mask[i];
++			if (!(v & (v - 1)))
++				return true;
++		}
+ 	}
+ 	return false;
+ }
+diff --git a/core/air/air_softmodem.h b/core/air/air_softmodem.h
+index 7f15771..2cf15de 100644
+--- a/core/air/air_softmodem.h
++++ b/core/air/air_softmodem.h
+@@ -76,7 +76,7 @@ typedef struct {
+ 	// Symbols out
+ 	uint8_t due;				// how far back in the line the next symbol's center is, in samples
+ 	int8_t sub;				// ... and the rest of it, in 1/16 sample (positive: later)
+-	uint16_t scale;				// line units to soft values, x 256 (from the last sync's level)
++	int16_t scale;				// signed line-to-soft scale, x 256 (P25 may have inverted polarity)
+ 	int16_t off;				// the last sync's offset, line units x 256
+ 	uint16_t since_sync;			// symbols since a sync set the timing (saturates)
+ 	uint8_t sync_wait;			// symbols until a found sync's first one goes out, + 1; 0 none
+diff --git a/core/p25/p25_follow.c b/core/p25/p25_follow.c
+index 453d132..7cf9baf 100644
+--- a/core/p25/p25_follow.c
++++ b/core/p25/p25_follow.c
+@@ -19,7 +19,7 @@ _Static_assert(sizeof(p25_follow_t) <= 480, "the trunking follower grew past its
+ 
+ #define NO_OP		0xFF	// acc.pend: nothing waiting
+ 
+-enum { PH_DWELL, PH_IDENT, PH_BACKOFF };
++enum { PH_DWELL, PH_NID, PH_IDENT, PH_BACKOFF, PH_LCCH_RETURN };
+ // Why a voice channel is left
+ enum { LEAVE_OTHER, LEAVE_TERM, LEAVE_ENC_GRANT, LEAVE_ENC_VOICE, LEAVE_NO_VOICE };
+ #define VOICE_RETRY_MS 5000u
+@@ -767,7 +767,7 @@ static void on_block(p25_follow_t *f, const uint8_t blk[P25_TSBK_BYTES], int32_t
+ 			f->have_id = true;
+ 		}
+ 		if (need && !f->have_id) {
+-			if (f->phase == PH_DWELL) {
++			if (f->phase == PH_DWELL || f->phase == PH_NID) {
+ 				f->phase = PH_IDENT;
+ 				f->t_state = now;
+ 			}
+@@ -903,8 +903,13 @@ void p25_follow_retuned(p25_follow_t *f, uint32_t now)
+ 		f->t_state = now;
+ 	if (f->view.state == P25_FOLLOW_VOICE)
+ 		f->t_call = f->t_good = now;
+-	else if (f->view.state == P25_FOLLOW_CONTROL)
++	else if (f->view.state == P25_FOLLOW_CONTROL) {
+ 		f->t_good = now;
++		// The TDMA tap starts from scratch after a voice call. Its first
++		// LCCH can take longer than the steady-state loss timer.
++		if (f->view.cc_tdma)
++			f->phase = PH_LCCH_RETURN;
++	}
+ 	view_end(f);
+ }
+ 
+@@ -934,6 +939,12 @@ void p25_follow_unit(p25_follow_t *f, const p25_rx_unit_t *u, uint32_t now)
+ 		uint8_t n = u->nsyms <= p25_blocks_syms(1) ? 1 : u->nsyms <= p25_blocks_syms(2) ? 2 : 3;
+ 		uint16_t nss = (uint16_t)(u->nsyms / 36);
+ 
++		// A valid trunking NID merits one extra dwell if all blocks fail CRC.
++		// Never claim a NAC or restart the deadline just from a header or RSSI.
++		if (f->view.state == P25_FOLLOW_HUNT && f->phase == PH_DWELL && !f->view.cc_tdma &&
++		    u->nid_errs >= 0 && (f->cfg->nac == P25_NAC_ANY || f->cfg->nac == u->nac))
++			f->phase = PH_NID;
++
+ 		// The site's status symbols say whether its inbound channel is busy: the last one of the unit counts
+ 		if (nss)
+ 			f->acc.busy = p25_status_get(u->air, (uint16_t)(nss - 1)) == P25_SS_BUSY;
+@@ -1040,8 +1051,10 @@ void p25_follow_tick(p25_follow_t *f, uint32_t now)
+ 			if (f->hooks->fallback)
+ 				f->hooks->fallback(f->ctx);
+ 		}
+-		if (f->phase == PH_DWELL && elapsed(now, f->t_state, P25_FOLLOW_DWELL_MS)) {
++		if ((f->phase == PH_DWELL && elapsed(now, f->t_state, P25_FOLLOW_DWELL_MS)) ||
++		    (f->phase == PH_NID && elapsed(now, f->t_state, 2u * P25_FOLLOW_DWELL_MS))) {
+ 			if (c->tdma_cc && !f->view.cc_tdma) {
++				f->phase = PH_DWELL;
+ 				f->view.cc_tdma = true;
+ 				f->view.cc_access = c->tdma_tx && f->hooks->send_lcch;
+ 				f->view.wacn = UINT32_MAX;
+@@ -1060,7 +1073,8 @@ void p25_follow_tick(p25_follow_t *f, uint32_t now)
+ 		}
+ 		break;
+ 	case P25_FOLLOW_CONTROL:
+-		if (elapsed(now, f->t_good, f->view.cc_tdma ? 240u : P25_FOLLOW_CC_LOST_MS)) {
++		if (elapsed(now, f->t_good, f->view.cc_tdma ?
++			    (f->phase == PH_LCCH_RETURN ? P25_FOLLOW_DWELL_MS : 240u) : P25_FOLLOW_CC_LOST_MS)) {
+ 			count(&f->view.cc_lost);
+ 			hunt_start(f, now);
+ 		} else if (f->view.cc_tdma) {
+diff --git a/core/p25/p25_lcch_follow.inc b/core/p25/p25_lcch_follow.inc
+index 8387569..79897ab 100644
+--- a/core/p25/p25_lcch_follow.inc
++++ b/core/p25/p25_lcch_follow.inc
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ 
+ enum {
+ 	LCCH_MFID_MOTOROLA = 0x90,
+@@ -185,9 +186,11 @@ void p25_follow_lcch(p25_follow_t *f, const uint8_t pdu[21], uint32_t now)
+ 	if (f->view.state == P25_FOLLOW_CONTROL && nac != f->view.nac)
+ 		return;
+ 	view_begin(f);
+-	if (f->view.state == P25_FOLLOW_CONTROL)
++	if (f->view.state == P25_FOLLOW_CONTROL) {
+ 		f->t_good = now;
+-	else if (f->phase == PH_DWELL && (f->cfg->nac == P25_NAC_ANY || f->cfg->nac == nac)) {
++		if (f->phase == PH_LCCH_RETURN)
++			f->phase = PH_IDENT;
++	} else if (f->phase == PH_DWELL && (f->cfg->nac == P25_NAC_ANY || f->cfg->nac == nac)) {
+ 		f->phase = PH_IDENT;
+ 		f->t_state = now;
+ 	}
+diff --git a/core/p25p2/p2_pcm.c b/core/p25p2/p2_pcm.c
+index cedc6de..389a8b0 100644
+--- a/core/p25p2/p2_pcm.c
++++ b/core/p25p2/p2_pcm.c
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ #include "p2_pcm.h"
+ #include <limits.h>
+ #include <string.h>
+@@ -19,6 +20,8 @@ void p2_pcm_reset(p2_pcm *p)
+     p->symbols = 0;
+     p->head = 0;
+     p->resume_voice = 0;
++    memset(p->eq, 0, sizeof p->eq);
++    memset(p->previous, 0, sizeof p->previous);
+     p->clock = (p2_slot_clock){ 0 };
+     p2_rx_reset(&p->rx);
+ }
+@@ -70,18 +73,36 @@ static unsigned dibit(int16_t value, int32_t gain, int32_t bias)
+     return centered > 2 * gain ? 1u : 0u;
+ }
+ 
++// S-ISCH is balanced and contains only the two outer levels. Avoid
++// extracting 40-bit fields on every probe of the 16 search phases.
++#define SYNC_LEVEL(i) (((P2_S_ISCH >> (38u - 2u * (i))) & 2u) ? -3 : 3)
++static const int8_t sync_levels[SYNC] = {
++    SYNC_LEVEL(0), SYNC_LEVEL(1), SYNC_LEVEL(2), SYNC_LEVEL(3), SYNC_LEVEL(4),
++    SYNC_LEVEL(5), SYNC_LEVEL(6), SYNC_LEVEL(7), SYNC_LEVEL(8), SYNC_LEVEL(9),
++    SYNC_LEVEL(10), SYNC_LEVEL(11), SYNC_LEVEL(12), SYNC_LEVEL(13), SYNC_LEVEL(14),
++    SYNC_LEVEL(15), SYNC_LEVEL(16), SYNC_LEVEL(17), SYNC_LEVEL(18), SYNC_LEVEL(19)
++};
++#undef SYNC_LEVEL
++
+ static void sync_fit(const p2_pcm_phase *phase, unsigned head, uint64_t header, int32_t *bias,
+                      int32_t *gain, uint32_t *score)
+ {
+     int32_t sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
++    bool sync = header == P2_S_ISCH;
++    if (sync)
++        syy = SYNC * 9;
+     for (unsigned k = 0; k < SYNC; k++) {
+-        int32_t x = phase->history[(head + k) % SYNC] / 16;
+-        int32_t y = levels[(header >> (38u - 2u * k)) & 3u];
++        int32_t x = phase->history[head] / 16;
++        if (++head == SYNC) head = 0;
++        int32_t y = sync_levels[k];
++        if (!sync) {
++            y = levels[(header >> (38u - 2u * k)) & 3u];
++            sy += y;
++            syy += y * y;
++        }
+         sx += x;
+-        sy += y;
+         sxy += x * y;
+         sxx += x * x;
+-        syy += y * y;
+     }
+     int32_t cov = SYNC * sxy - sx * sy;
+     int32_t xx = SYNC * sxx - sx * sx;
+@@ -96,6 +117,72 @@ static void sync_fit(const p2_pcm_phase *phase, unsigned head, uint64_t header,
+     *bias = (sx * 4096 - *gain * sy) / SYNC;
+ }
+ 
++// Only a known S-ISCH trains the discriminator equalizer. Work in units of
++// 32 ADC counts so residuals and the sums of squares fit in signed 32 bits.
++static int32_t neighbor(const int16_t *x, unsigned i, unsigned tap, int32_t off)
++{
++    static const int8_t delays[] = { -1, 1, -2, -3, 0 };
++    return x[(int)i + delays[tap]] / 32 - off;
++}
++
++static int32_t residual(const int16_t *x, unsigned i, const int8_t eq[5], int32_t off, int32_t gain)
++{
++    int32_t prediction = 0;
++    for (unsigned j = 0; j < 5; ++j)
++        prediction += eq[j] * neighbor(x, i, j, off);
++    int32_t known = sync_levels[i];
++    return x[i] / 32 - off - gain * known - prediction / 128;
++}
++
++// Four coordinate-descent passes over the 16 inner symbols. Validate the
++// improvement on the actual sync before using the coefficients on payload.
++static bool __attribute__((noinline)) train_eq(const int16_t *x, int32_t bias, int32_t gain, int8_t eq[5])
++{
++    int32_t off = bias / 8192, level = gain / 8192;
++    if (level > -4 && level < 4)
++        return false;
++    int32_t before = 0, after = 0;
++    for (unsigned i = 3; i < SYNC - 1; ++i) {
++        int32_t e = residual(x, i, eq, off, level);
++        before += e * e;
++    }
++    if (before < 2 * level * level)
++        return false;
++    for (unsigned pass = 0; pass < 4; ++pass) {
++        for (unsigned j = 0; j < 5; ++j) {
++            int32_t cross = 0, power = 0;
++            for (unsigned i = 3; i < SYNC - 1; ++i) {
++                int32_t v = neighbor(x, i, j, off);
++                cross += v * residual(x, i, eq, off, level);
++                power += v * v;
++            }
++            if (power < 128)
++                return false;
++            int32_t q = eq[j] + cross / (power / 128);
++            eq[j] = (int8_t)(q < -48 ? -48 : q > 48 ? 48 : q);
++        }
++    }
++    for (unsigned i = 3; i < SYNC - 1; ++i) {
++        int32_t e = residual(x, i, eq, off, level);
++        after += e * e;
++    }
++    return after < before / 2 && after <= 8 * level * level;
++}
++
++static void __attribute__((noinline)) track_levels(p2_pcm *p, const int16_t *x, uint32_t score,
++                                                   int32_t bias, int32_t gain)
++{
++    int8_t eq[5] = { 0 };
++    if (!train_eq(x, bias, gain, eq)) {
++        if (score < 900)
++            return;
++        memset(eq, 0, sizeof eq);
++    }
++    memcpy(p->eq, eq, sizeof eq);
++    p->gain = gain;
++    p->bias = bias;
++}
++
+ static void track_from(p2_pcm *p, unsigned tick, unsigned phase)
+ {
+     unsigned next = tick + phase + 16u;
+@@ -165,7 +252,7 @@ static bool __attribute__((noinline)) resume_header(p2_pcm *p, unsigned tick)
+ static void search_symbol(p2_pcm *p, unsigned tick)
+ {
+     unsigned best = SEARCH;
+-    unsigned score_best = 0;
++    unsigned score_best = 0, header_score = 0;
+     int32_t best_bias = 0, best_gain = 0;
+     unsigned write = p->head;
+     p->head = (p->head + 1u) % SYNC;
+@@ -180,6 +267,7 @@ static void search_symbol(p2_pcm *p, unsigned tick)
+         if (p2_pcm_candidate(phase, p->symbols, gain < 0, (uint16_t)score) && phase->score > score_best) {
+             best = k;
+             score_best = phase->score;
++            header_score = score;
+             best_bias = bias;
+             best_gain = gain;
+         }
+@@ -191,8 +279,17 @@ static void search_symbol(p2_pcm *p, unsigned tick)
+     p->gain = best_gain;
+     for (unsigned k = 0; k < SYNC; k++)
+         p2_rx_dibit(&p->rx, dibit(p->search[best].history[(p->head + k) % SYNC], p->gain, p->bias));
+-    if (p->rx.locked)
++    if (p->rx.locked) {
++        // The first I-ISCH can be the only chance to learn the voice slot
++        // before the PTT. Reuse an idle phase instead of adding stack space.
++        int16_t *header = p->search[(best + 1u) % SEARCH].history;
++        for (unsigned i = 0; i < SYNC; ++i)
++            header[i] = p->search[best].history[(p->head + i) % SYNC];
++        track_levels(p, header, header_score, best_bias, best_gain);
++        for (unsigned i = 0; i < 3; ++i)
++            p->previous[i] = header[SYNC - 1u - i];
+         track_from(p, tick, best);
++    }
+ }
+ 
+ static void track_symbol(p2_pcm *p)
+@@ -210,6 +307,7 @@ static void track_symbol(p2_pcm *p)
+         p->search[2].history[pos] = symbol(p, sample + (tick == 11u), (tick + 1u) % 12u);
+         if (pos == SYNC - 1u) {
+             uint32_t best = 0;
++            int32_t best_bias = 0, best_gain = 0;
+             static const unsigned order[] = { 1, 0, 2 };
+             for (unsigned k = 0; k < 3; k++) {
+                 unsigned phase = order[k];
+@@ -219,11 +317,31 @@ static void track_symbol(p2_pcm *p)
+                 if (score > best && (gain < 0) == (p->gain < 0)) {
+                     best = score;
+                     correction = (int)phase - 1;
++                    best_bias = bias;
++                    best_gain = gain;
+                 }
+             }
++            if (best)
++                track_levels(p, p->search[1 + correction].history, best, best_bias, best_gain);
++        }
++    }
++    int32_t filtered = value;
++    if (p->eq[0] || p->eq[1] || p->eq[2] || p->eq[3] || p->eq[4]) {
++        int32_t off = p->bias / 256;
++        int32_t echo = p->eq[0] * (p->previous[0] - off) + p->eq[2] * (p->previous[1] - off)
++                     + p->eq[3] * (p->previous[2] - off) + p->eq[4] * (value - off);
++        if (p->eq[1]) {
++            unsigned ahead = tick + (unsigned)(16 + correction);
++            echo += p->eq[1] * (symbol(p, sample + ahead / 12u, ahead % 12u) - off);
+         }
++        filtered -= echo / 128;
++        if (filtered > INT16_MAX) filtered = INT16_MAX;
++        if (filtered < INT16_MIN) filtered = INT16_MIN;
+     }
+-    p2_rx_dibit(&p->rx, dibit(value, p->gain, p->bias));
++    p->previous[2] = p->previous[1];
++    p->previous[1] = p->previous[0];
++    p->previous[0] = value;
++    p2_rx_dibit(&p->rx, dibit((int16_t)filtered, p->gain, p->bias));
+     if (pos == SYNC - 1u) {
+         // The ISCH spans the slot boundary. The last symbol starts nine symbols after it.
+         uint32_t symbol_us = p->samples_epoch_us + sample * SAMPLE_US + (tick * SAMPLE_US + 6u) / 12u;
+@@ -235,6 +353,8 @@ static void track_symbol(p2_pcm *p)
+     if (!p->rx.locked) {
+         p->head = 0;
+         p->clock.streak = 0;
++        memset(p->eq, 0, sizeof p->eq);
++        memset(p->previous, 0, sizeof p->previous);
+         p->clock.resumed = false;
+         memset(p->search, 0, sizeof p->search);
+     }
+@@ -249,8 +369,8 @@ void p2_pcm_push(p2_pcm *p, const int16_t *pcm, unsigned n, uint32_t first_us)
+             for (unsigned tick = 0; tick < 48u && !p->rx.locked; tick += 16u, p->symbols++)
+                 search_symbol(p, tick);
+         }
+-        // The FIR requires 12 later samples, plus one for the late timing probe at tick 11.
+-        while (p->rx.locked && (int32_t)(p->samples - p->track_sample) >= 14)
++        // Twelve later FIR samples plus two for the equalizer's next symbol.
++        while (p->rx.locked && (int32_t)(p->samples - p->track_sample) >= 15)
+             track_symbol(p);
+     }
+ }
+diff --git a/core/p25p2/p2_pcm.h b/core/p25p2/p2_pcm.h
+index 19cf76e..502ec64 100644
+--- a/core/p25p2/p2_pcm.h
++++ b/core/p25p2/p2_pcm.h
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ #ifndef P2_PCM_H
+ #define P2_PCM_H
+ #include "p2_call.h"
+@@ -57,6 +58,8 @@ typedef struct {
+     uint32_t resume_us;
+     int32_t bias;
+     int32_t gain;
++    int16_t previous[3];
++    int8_t eq[5];  /* Q7 corrections: one back, one ahead, two back, three back, center */
+     uint16_t symbols;
+     uint8_t track_tick;
+     uint8_t head;
+diff --git a/core/radio/phase2_radio.inc b/core/radio/phase2_radio.inc
+index 2ffb85a..a68d8d9 100644
+--- a/core/radio/phase2_radio.inc
++++ b/core/radio/phase2_radio.inc
+@@ -1,10 +1,12 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ /* Called by the radio task with the Phase 1 provider stopped. */
+ static struct {
+ 	p2_pcm pcm;
+ 	uint32_t time;
+ 	uint32_t source;
+ 	bool active, tap, have_time, clear, playing, group_seen, test;
++	uint8_t start_retries;
+ } phase2;
+ 
+ static void phase2_mute(void)
+@@ -97,6 +99,7 @@ static void phase2_stop(void)
+ 	if (phase2.tap)
+ 		board.baseband->rx_stop();
+ 	phase2.active = phase2.tap = false;
++	phase2.start_retries = 0;
+ }
+ 
+ static void phase2_lcch(void *ctx, uint8_t slot, const uint8_t pdu[P2_LCCH_BYTES])
+@@ -109,6 +112,7 @@ static void phase2_start(p25_follow_t *f, bool control)
+ {
+ 	phase2.active = true;
+ 	phase2.tap = board.baseband->rx_start();
++	phase2.start_retries = phase2.tap ? 0 : 3;
+ 	phase2.have_time = false;
+ 	phase2.source = 0;
+ 	p2_rx_init(&phase2.pcm.rx, control ? P2_RX_CONTROL : f->view.voice_slot, f->view.wacn, f->view.sysid, f->view.nac,
+@@ -123,8 +127,17 @@ static void phase2_poll(void)
+ 	int16_t pcm[64];
+ 	const hal_baseband_t *bb = board.baseband;
+ 
+-	if (!phase2.tap)
+-		return;
++	if (!phase2.tap) {
++		// A busy provider on the FDMA-to-TDMA handoff is not a dead
++		// carrier. Retry only a successful RF tune, on bounded polls.
++		if (!phase2.active || !phase2.start_retries || phase2_tx != AIR_TX_IDLE)
++			return;
++		phase2.start_retries--;
++		if (!bb->rx_start())
++			return;
++		phase2.tap = true;
++		phase2.start_retries = 0;
++	}
+ 	for (unsigned block = 0; block < 8; block++) {
+ 		uint32_t now = 0;
+ 		uint16_t n;
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index 062d783..839db20 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -112,6 +112,15 @@ static p25_call_stats_t call_base;	// the call layer's counters when the engine
+ static air_session_stats_t air_base;
+ static uint32_t rx_calls_base, tx_calls_base, filler_base;
+ #if CONFIG_P25_TRUNK
++#if CONFIG_RSSI_GRAPH
++static uint32_t trunk_rx_hz, trunk_rx_ms;
++
++uint32_t radio_p25_rssi_hz(void)
++{
++	// Discard the RF transition, including a decoder-only restart on the same carrier.
++	return hal_millis() - trunk_rx_ms >= 32u ? trunk_rx_hz : 0;
++}
++#endif
+ static bool trunk;			// the engine runs a trunked channel
+ static radio_p25_trunk_view_t tview;	// the radio task's copy, for any task
+ static uint8_t twhy;			// RADIO_P25T_WHY_* of the last PTT refused or request failed
+@@ -563,14 +572,17 @@ static void trunk_service(p25_mem_t *m)
+ #endif
+ 		}
+ 		// A frequency the radio can't receive stays untuned: the follower hears nothing there and moves on
+-		if (hz != 0 && board_in_band(hz, false) && !radio_listen_band(hz)) {
+-			board.radio->rx(hz, RADIO_BW_12K5, &no_tone);
+-		} else {
++		bool tuned = hz && board_in_band(hz, false) && !radio_listen_band(hz) &&
++			     board.radio->rx(hz, RADIO_BW_12K5, &no_tone);
++		if (!tuned)
+ 			stats.trunk_untuned++;
+-		}
++#if CONFIG_RSSI_GRAPH
++		trunk_rx_hz = tuned ? hz : 0;
++		trunk_rx_ms = hal_millis();
++#endif
+ 		stats.trunk_retunes++;
+ 		if (want_tdma) {
+-			if (hz && board_in_band(hz, false) && !radio_listen_band(hz))
++			if (tuned)
+ 				phase2_start(&t->f, control_tdma);
+ 			else
+ 				phase2.active = true;
+diff --git a/core/radio/radio_p25.h b/core/radio/radio_p25.h
+index 18e62f9..d16f1a8 100644
+--- a/core/radio/radio_p25.h
++++ b/core/radio/radio_p25.h
+@@ -114,6 +114,9 @@ typedef struct {
+ 	uint32_t tdma_start_us;
+ } radio_p25_trunk_view_t;
+ void radio_p25_trunk_view(radio_p25_trunk_view_t *out);
++#if CONFIG_RSSI_GRAPH
++uint32_t radio_p25_rssi_hz(void); // radio task, actual settled trunk carrier or zero
++#endif
+ 
+ // Transmitting on a trunked channel (radio task; docs/spec/p25-trunking.md 7). The follower's transmit side is on
+ bool radio_p25_trunk_tx(void);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 7a4316a..d3ee088 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -12344,8 +12344,13 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 	sm->view.rssi_dbm = rssi_held(sm, st.rssi_dbm);
+ #if CONFIG_RSSI_GRAPH
+-	if (own_rx && !sm->hotspot && !sm->view.scan && sm->view.state != RS_TX && st.rssi_dbm < 0) {
+-		sm->view.rssi_sample_hz = sm->view.ch.rx_hz;
++	if (own_rx && !sm->hotspot && !sm->view.scan && sm->view.state != RS_TX && !st.rx_unlocked && st.rssi_dbm < 0) {
++		uint32_t hz = sm->view.ch.rx_hz;
++#if CONFIG_P25_TRUNK
++		if (radio_p25_trunked())
++			hz = radio_p25_rssi_hz();
++#endif
++		sm->view.rssi_sample_hz = hz;
+ 		sm->view.rssi_sample_ms = now_ms;
+ 		sm->view.rssi_sample_dbm = st.rssi_dbm;
+ 	}
+diff --git a/core/ui/ui_rssi.c b/core/ui/ui_rssi.c
+index 87d72a1..5e58836 100644
+--- a/core/ui/ui_rssi.c
++++ b/core/ui/ui_rssi.c
+@@ -33,10 +33,20 @@ static uint8_t sample_at(unsigned age)
+ 	return history[(next + HISTORY_SIZE - 1u - age) % HISTORY_SIZE];
+ }
+ 
++static uint32_t graph_hz(const radio_view_t *v)
++{
++#if CONFIG_P25_TRUNK
++	if (v->p25.trunk != RADIO_P25_TRUNK_OFF)
++		return v->p25.voice_hz ? v->p25.voice_hz : v->p25.control_hz;
++#endif
++	return v->ch.rx_hz;
++}
++
+ void ui_rssi_tick(const radio_view_t *v, uint32_t now_ms)
+ {
+-	if (frequency != v->ch.rx_hz) {
+-		frequency = v->ch.rx_hz;
++	uint32_t hz = graph_hz(v);
++	if (frequency != hz) {
++		frequency = hz;
+ 		count = next = 0;
+ 	}
+ 	unsigned elapsed = count ? (now_ms - last_ms) / SAMPLE_MS : 1u;
+@@ -113,7 +123,7 @@ static void graph_draw(void)
+ 	int y = ui_draw_top(v, &ui_st, TR(RSSI_GRAPH_TITLE, "RSSI graph"), text) + 2;
+ 
+ 	sb_init(&b, text, sizeof text);
+-	sb_freq(&b, v->ch.rx_hz);
++	sb_freq(&b, graph_hz(v));
+ 	gfx_text(font, 0, y, text, ui_col.fg);
+ 
+ 	sb_init(&b, text, sizeof text);
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index ee7f32e..da231c5 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -233,7 +233,7 @@ p25TrunkTest: p25TrunkTest.c test_tdma_access.inc $(P25TRUNK) $(P25TDMA) $(wildc
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -o $@ p25TrunkTest.c $(P25TRUNK) $(P25TDMA) -lm
+ 
+ TESTS += phase2ReceiveGateTest
+-phase2ReceiveGateTest: phase2ReceiveGateTest.c $(CORE)/radio/phase2_radio.inc $(P25TRUNK) $(P25TDMA)
++phase2ReceiveGateTest: phase2ReceiveGateTest.c $(CORE)/radio/phase2_radio.inc $(CORE)/radio/p2_selftest_wave.inc $(wildcard $(CORE)/p25p2/*.h) $(P25TRUNK) $(P25TDMA)
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -Werror -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -o $@ phase2ReceiveGateTest.c $(P25TRUNK) $(P25TDMA) -lm
+ 
+ # The P25 voice path: engine frames through the full-rate decoder to PCM blocks (core/p25/p25Voice.c)
+@@ -475,7 +475,7 @@ RCP25T  := $(RCP25) $(CORE)/p25/p25_tsbk.c $(CORE)/p25/p25_follow.c $(wildcard $
+ radioCoreTestP25T: test_tdma_ptt.inc test_tdma_receive.inc p2_end_tail.inc $(CORE)/radio/phase2_radio.inc $(CORE)/radio/p2_selftest_wave.inc $(RCP25T) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+                    $(CORE)/ui/ui_svc.h $(wildcard $(CORE)/p25/*.h) $(wildcard $(CORE)/air/*.h)
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
+-		-DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_AIR_RAW=1 -DHAL_VOCODER_LEND_BYTES=0x4000 -o $@ $(RCP25T) -lm
++		-DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_AIR_RAW=1 -DHAL_VOCODER_LEND_BYTES=0x4000 -o $@ $(RCP25T) -lm
+ 
+ # The same with NXDN conventional (CONFIG_NXDN): the far end is an NXDN engine on the fake board.air; the voice goes
+ # through the DMR side's vocoder path. No vocoder lends memory (as on the STM32 platform)
+diff --git a/tests/host/p25TrunkTest.c b/tests/host/p25TrunkTest.c
+index 3e184de..9943832 100644
+--- a/tests/host/p25TrunkTest.c
++++ b/tests/host/p25TrunkTest.c
+@@ -1773,6 +1773,7 @@ static const struct { double cpk, sigma; uint16_t told; const char *what; } leve
+ 	{ 2000, 500, 2000, "noise 500" },
+ 	{ 2000, 800, 2000, "noise 800" },	// some blocks lost: near the edge (at 1500 nothing locks)
+ 	{ 1700, 250, 0, "unknown scale, noise 250" },
++	{ -1700, 250, 0, "inverted tap, unknown scale" },
+ };
+ 
+ // A system with calls of every kind: hunt past a dead channel, follow ours, skip the rest
+@@ -1914,6 +1915,7 @@ int main(void)
+ 	testFollowOptions();
+ 	testAccess();
+ 	test_tdma_access();
++	test_nid_dwell();
+ 	test_lcch_follow();
+ 	test_lcch_ptt(false);
+ 	test_lcch_ptt(true);
+diff --git a/tests/host/phase2ReceiveGateTest.c b/tests/host/phase2ReceiveGateTest.c
+index 168c354..9eaeb9d 100644
+--- a/tests/host/phase2ReceiveGateTest.c
++++ b/tests/host/phase2ReceiveGateTest.c
+@@ -10,12 +10,21 @@
+ #include "p25/p25_follow.h"
+ #include "p25p2/p2_pcm.h"
+ 
++#include "radio/p2_selftest_wave.inc"
+ static unsigned checks, failures, audio_frames;
++static uint8_t received[100][P2_VCW_BYTES];
+ static uint32_t clock_ms;
+ #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+ 
+ uint32_t hal_millis(void) { return clock_ms; }
+-static bool capture_start(void) { return true; }
++static unsigned busy_attempts;
++static bool capture_start(void)
++{
++	if (!busy_attempts)
++		return true;
++	busy_attempts--;
++	return false;
++}
+ static void capture_stop(void) {}
+ static uint16_t capture_read(int16_t *pcm, uint16_t size) { (void)pcm; (void)size; return 0; }
+ static uint32_t capture_time(void) { return clock_ms * 1000u; }
+@@ -27,7 +36,13 @@ static const hal_baseband_t capture = {
+ const board_t board = { .baseband = &capture };
+ 
+ static void audio_begin(const dmr_caller_t *caller, void *ctx) { (void)caller; (void)ctx; }
+-static void audio_frame(const uint8_t *frame, void *ctx) { (void)frame; (void)ctx; audio_frames++; }
++static void audio_frame(const uint8_t *frame, void *ctx)
++{
++	(void)ctx;
++	if (audio_frames < 100)
++		memcpy(received[audio_frames], frame, P2_VCW_BYTES);
++	audio_frames++;
++}
+ static void audio_end(void *ctx) { (void)ctx; }
+ static const dmr_voice_sink_t audio_sink = {
+ 	.begin = audio_begin, .frame = audio_frame, .end = audio_end,
+@@ -137,9 +152,76 @@ static void test_sync_entry(void)
+ 	CHECK(p2_pcm_candidate(&p, b, true, 990));
+ }
+ 
++static void test_busy_capture(void)
++{
++	p25_follow_t f;
++	busy_attempts = 10;
++	begin(&f, 0);
++	for (unsigned i = 0; i < 12; ++i)
++		phase2_poll();
++	CHECK(!phase2.tap && !phase2.playing && busy_attempts == 6);
++	phase2_stop();
++	busy_attempts = 0;
++	phase2_poll();
++	CHECK(!phase2.tap && !audio_frames);
++}
++
++static void test_discriminator(void)
++{
++	p25_follow_t f;
++	uint8_t reference[80][P2_VCW_BYTES];
++	for (unsigned mode = 0; mode < 5; ++mode) {
++		begin(&f, 0);
++		memset(received, 0, sizeof received);
++		for (unsigned i = 0; i < sizeof p2_fixture; i += 64) {
++			int16_t samples[64];
++			unsigned n = sizeof p2_fixture - i;
++			if (n > 64)
++				n = 64;
++			for (unsigned j = 0; j < n; ++j) {
++				unsigned pos = i + j;
++				int gain = 256, echo = 0, off = 0;
++				if (mode && pos >= 960)
++					gain = 128;
++				if (mode == 1 && pos / 960u % 2u == 0)
++					gain = 256;
++				if ((mode == 2 || mode == 3) && pos)
++					echo = 80 * p2_fixture[pos - 1];
++				if (mode == 4 && pos >= 2) {
++					echo = 55 * p2_fixture[pos - 2];
++					off = 1200;
++				}
++				int v = gain * p2_fixture[pos] + echo + off;
++				samples[j] = (int16_t)(mode == 3 ? -v : v);
++			}
++			clock_ms = i / 8u;
++			p2_pcm_push(&phase2.pcm, samples, n, i * 125u);
++		}
++		CHECK(audio_frames == 80);
++		CHECK(phase2.pcm.rx.sync_losses == 0);
++		CHECK(phase2.pcm.rx.mac_ok >= 23);
++		if (!mode)
++			memcpy(reference, received, sizeof reference);
++		unsigned errors = 0;
++		for (unsigned i = 0; i < 80; ++i)
++			for (unsigned j = 0; j < P2_VCW_BYTES; ++j)
++				errors += __builtin_popcount(received[i][j] ^ reference[i][j]);
++		printf("  Phase 2 tap %u: %u frames, %u changed bits, %u valid MACs\n",
++		       mode, audio_frames, errors, phase2.pcm.rx.mac_ok);
++		// Require exact air words except for the longer, two-sample echo.
++		// Its raw bit error budget before AMBE FEC is one in 500.
++		CHECK(errors <= (mode == 4 ? sizeof reference * 8u / 500u : 0u));
++		p2_pcm_reset(&phase2.pcm);
++		for (unsigned k = 0; k < sizeof phase2.pcm.eq; ++k)
++			CHECK(!phase2.pcm.eq[k]);
++	}
++}
++
+ int main(void)
+ {
+ 	test_sync_entry();
++	test_busy_capture();
++	test_discriminator();
+ 	for (uint8_t slot = 0; slot < 2; slot++) {
+ 		test_active(slot);
+ 		test_ptt(slot);
+diff --git a/tests/host/test_tdma_access.inc b/tests/host/test_tdma_access.inc
+index bb91360..5872599 100644
+--- a/tests/host/test_tdma_access.inc
++++ b/tests/host/test_tdma_access.inc
+@@ -1,6 +1,46 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ #include "p25p2/uplink_grant.h"
+ 
++static void test_nid_dwell(void)
++{
++    static const p25_follow_cc_t cc[] = { { .hz = 450000000u } };
++    p25_follow_cfg_t cfg = { .nac = NAC, .tdma_rx = true, .tdma_cc = true, .ncc = 1, .cc = cc };
++    p25_follow_t f;
++    uint8_t b[P25_TSBK_BYTES], air[P25_UNIT_BYTES_MAX];
++    p25_rx_unit_t u = { .duid = P25_DUID_TSDU, .nac = NAC, .nsyms = 180, .air = air };
++    cc_alive = false;
++    for (unsigned mode = 0; mode < 3; ++mode) {
++        ntunes = 0;
++        now_ms = 10000;
++        p25_follow_begin(&f, &cfg, &fhooks, NULL, now_ms);
++        retune(&f);
++        mk_net(b, WACN, SYSID);
++        b[10] ^= 1; // valid NID, bad block CRC
++        u.nac = mode == 2 ? NAC ^ 1u : NAC;
++        p25_unit_begin(air, 180, u.nac, P25_DUID_TSDU, P25_SS_IDLE);
++        p25_block_put(air, 0, b);
++        p25_follow_unit(&f, &u, now_ms);
++        run_ms(&f, P25_FOLLOW_DWELL_MS);
++        CHECK(view(&f).state == P25_FOLLOW_HUNT && !view(&f).blocks, "NID alone cannot lock");
++        if (mode == 2) {
++            CHECK(ntunes == 2 && view(&f).cc_tdma, "foreign NAC gets no extra dwell");
++        } else if (mode == 1) {
++            p25_follow_unit(&f, &u, now_ms);
++            run_ms(&f, P25_FOLLOW_DWELL_MS);
++            CHECK(ntunes == 2 && view(&f).cc_tdma, "invalid blocks cannot pin the FDMA probe");
++            run_ms(&f, P25_FOLLOW_DWELL_MS);
++            CHECK(ntunes == 3 && !view(&f).cc_tdma, "TDMA still gets one normal probe");
++        } else {
++            CHECK(ntunes == 1 && !view(&f).cc_tdma, "matching NID gets one extra dwell");
++            cc_unit_ss(&f, P25_SS_IDLE);
++            CHECK(view(&f).state == P25_FOLLOW_CONTROL && view(&f).nac == NAC,
++                  "CRC-checked network status completes the lock");
++        }
++        p25_follow_end(&f);
++    }
++}
++
+ static void test_lcch_follow(void)
+ {
+     static const p25_follow_cc_t cc[] = { { .hz = HZ_CC1, .tx_hz = HZ_CC1_IN } };
+@@ -59,6 +99,18 @@ static void test_lcch_follow(void)
+     p25_follow_tdma_end(&f, now_ms);
+     CHECK(ntunes == 4 && tunes[3].what == P25_FOLLOW_TUNE_LCCH && tunes[3].hz == HZ_CC1,
+           "voice terminator returns to TDMA control");
++    retune(&f);
++    run_ms(&f, 360);
++    CHECK(ntunes == 4 && view(&f).state == P25_FOLLOW_CONTROL && view(&f).cc_tdma,
++          "allow a complete superframe for LCCH reacquisition after voice");
++    memset(pdu + 1, 0, 18);
++    pdu[1] = 0x7B;
++    mk_net(b, WACN, SYSID);
++    memcpy(pdu + 2, b + 2, 8);
++    p25_follow_lcch(&f, pdu, now_ms);
++    run_ms(&f, 240);
++    CHECK(view(&f).state == P25_FOLLOW_HUNT && ntunes == 5,
++          "normal LCCH loss timeout after reacquisition");
+     p25_follow_end(&f);
+ }
+ 
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+index 5a1f0d5..2370d24 100644
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ #ifdef P2_TEST_TAP
+ #include "hal_baseband.h"
+ #include "radio/p2_selftest_wave.inc"
+@@ -10,11 +11,16 @@ _Static_assert(P2_END_AT_MS * 8u + sizeof p2_end_tail == sizeof p2_fixture, "Pha
+ static uint32_t p2_test_start_ms, p2_test_pos;
+ static uint32_t p2_test_offset_ms, p2_test_delay_ms;
+ static bool p2_test_receiving, p2_test_silent, p2_test_sync_fade;
+-static bool p2_test_tick_during_read;
++static bool p2_test_tick_during_read, p2_test_step;
+ static uint32_t p2_test_last_read_ms;
++static unsigned p2_test_busy;
+ 
+ static bool p2_test_start(void)
+ {
++	if (p2_test_busy) {
++		p2_test_busy--;
++		return false;
++	}
+ 	p2_test_start_ms = now + p2_test_delay_ms;
+ 	p2_test_pos = p2_test_offset_ms * 8u;
+ 	p2_test_receiving = true;
+@@ -43,7 +49,11 @@ static uint16_t p2_test_read(int16_t *pcm, uint16_t max)
+ 		// 120 ms pair, leaving the second header and the voice payload intact.
+ 		if (p2_test_sync_fade && pos < P2_END_AT_MS * 8u && pos % 960u < 30u)
+ 			sample = 0;
+-		pcm[n++] = (int16_t)sample * 256;
++		// Receiver settles after initial sync. The rest of the call has lower gain and a delayed copy.
++		if (p2_test_step && pos && pos < P2_END_AT_MS * 8u)
++			pcm[n++] = sample * (pos >= 960u ? 128 : 256) + 80 * p2_fixture[pos - 1];
++		else
++			pcm[n++] = (int16_t)sample * 256;
+ 	}
+ 	if (n)
+ 		p2_test_last_read_ms = now;
+@@ -96,6 +106,7 @@ static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, ui
+ 	ambeVoiceGetStats(&before);
+ 	p2_test_last_read_ms = now - 1u;
+ 	p2_test_tick_during_read = true;
++	hw.st.rssi_dbm = -105;
+ 	site.grant_tg = tg;
+ 	site.grant_ch = 0x3014;
+ 	for (unsigned i = 0; i < 60 && !p2_test_receiving; i++)
+@@ -116,6 +127,9 @@ static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, ui
+ 	}
+ 	CHECK(v->phase2 && sm.view.state == RS_RX && v->dst == tg && (v->flags & RADIO_P25_PLAYED));
+ 	CHECK(v->nac == TS_NAC && v->control_nac == TS_NAC && v->voice_hz == TS_VOICE);
++#if CONFIG_RSSI_GRAPH
++	CHECK(sm.view.rssi_sample_hz == TS_VOICE && sm.view.rssi_sample_dbm == -105);
++#endif
+ 	run(p2_test_start_ms + P2_END_AT_MS - offset_ms + 235u - now);
+ 	CHECK(p2_test_receiving && v->trunk == RADIO_P25_TRUNK_VOICE && hw.rx_hz == TS_VOICE);
+ 	run(165);
+@@ -124,7 +138,14 @@ static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, ui
+ 	CHECK(!v->phase2 && !p2_test_receiving && v->trunk == RADIO_P25_TRUNK_CONTROL && hw.rx_hz == TS_CC1);
+ 	CHECK(v->control_hz == TS_CC1 && v->control_nac == TS_NAC && !v->voice_hz);
+ 	CHECK(hw.tx_calls == 0);
+-
++#if CONFIG_RSSI_GRAPH
++	run(100);
++	CHECK(sm.view.rssi_sample_hz == TS_CC1);
++	hw.st.rx_unlocked = true;
++	run(100);
++	CHECK(!sm.view.rssi_sample_hz);
++	hw.st.rx_unlocked = false;
++#endif
+ 	p2_test_tick_during_read = false;
+ 	req(RREQ_ZONE_POS, 0);
+ 	site.on = false;
+@@ -139,6 +160,10 @@ static void test_p25_tdma_receive(void)
+ 	p2_test_sync_fade = true;
+ 	test_p25_tdma_receive_case(0, 0, 70);
+ 	p2_test_sync_fade = false;
++	p2_test_busy = 2;
++	p2_test_step = true;
++	test_p25_tdma_receive_case(0, 0, 60);
++	p2_test_step = false;
+ 	p2_test_offset_ms = p2_test_delay_ms = 0;
+ }
+ 

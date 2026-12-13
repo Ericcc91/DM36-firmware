@@ -78,6 +78,35 @@ During acquisition the receiver checks the cadence of synchronization headers ac
 It can lock when one S-ISCH per pair is lost. The following information-bearing header still identifies
 the slot, and the voice path still checks the group and encryption state before playing audio.
 
+## DM36 control and voice tracking in the experimental image
+
+The DM36 `-p25p2` build accepts either discriminator polarity on FDMA control and voice channels.
+If a trunking header has a matching NID but the signaling blocks fail CRC, the FDMA probe can stay
+for one extra dwell, up to 1200 ms in total. More failed blocks cannot extend it further. A valid block
+and the configured identity checks are still required to hold the site. After a voice call, the TDMA
+control receiver gets 600 ms to reacquire its first valid LCCH. The normal loss timer then returns to 240 ms.
+
+On a TDMA grant, a busy capture provider gets up to three retries after a successful tune. The receiver
+uses the known S-ISCH symbols to update level, offset and timing. A five-tap equalizer compensates for
+short echoes when its measured sync error drops by more than half and passes an absolute limit. A new
+tune, discontinuity or loss of lock clears the coefficients. Slot, group and clear-call checks still apply.
+
+The RSSI graph follows the actual control or voice frequency and clears its history when that frequency
+changes. Samples within 32 ms of tuning, failed tunes and an unlocked synthesizer leave gaps. A control
+channel and its voice carriers can differ substantially in strength.
+
+In the host fixture, alternating level changes recovered 80 voice frames compared with 62 before the fix.
+With a one-sample echo and a level drop, both polarities recovered all 80 frames bit-for-bit compared with
+zero frames before the fix. The longer two-sample echo with a DC offset recovered all 80 with four raw
+bit differences before AMBE error correction. These are simulated discriminator samples. They do not measure
+RF sensitivity, establish compatibility with every simulcast site, or verify audible output on a handset.
+
+For a field comparison, install the experimental profile with the radio's matching codec. Use an authorized
+clear test call and record the **control frequency and NAC**, the **voice frequency and group**, and
+whether audio plays and the radio returns to control. At 850 MHz check **RX past bands** and **PLL?**.
+Compare the same control carrier at the same location with a known receiver. Extended tuning is experimental
+and this change does not adjust the RF front end or the RSSI calibration.
+
 ## Initial modem assessment
 
 Phase 2 needs these two waveforms:
