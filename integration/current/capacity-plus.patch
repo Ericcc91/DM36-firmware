@@ -44,14 +44,21 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +	return CONFIG_DMR_TRUNK_TX && !(ms->cfg->opts & (T3_OPT_LISTEN_ONLY | T3_OPT_CAPPLUS));
  }
  
-@@ -85,4 +85,6 @@
- static void tune(t3_ms_t *ms, uint32_t now, const t3_chan_t *c, uint8_t slot, bool payload)
- {
-+	ms->cap_frag[0].used = ms->cap_frag[1].used = 0;
-+	ms->cap_idle = false;
- 	ms->tuned = *c;
- 	ms->tuned_ms = now;
-@@ -182,4 +184,13 @@
+@@ -96,6 +96,11 @@
+ 	a.payload = payload;
+ 	push(ms, &a);
+-	ms->mbc[0].open = false;
+-	ms->mbc[1].open = false;
++	if (ms->cfg->opts & T3_OPT_CAPPLUS) {
++		ms->cap.frag[0].used = ms->cap.frag[1].used = 0;
++		ms->cap.idle = false;
++	} else {
++		ms->mbc[0].open = false;
++		ms->mbc[1].open = false;
++	}
+ 	ms->udt_rx.open = false;
+ 	ms->slc_foreign = 0;
+@@ -182,4 +187,13 @@
  static void hunt_next(t3_ms_t *ms, uint32_t now)
  {
 +	if ((ms->cfg->opts & T3_OPT_CAPPLUS) && ms->cfg->plan.ntable) {
@@ -65,7 +72,7 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +	}
  	uint32_t dwell = T3_DWELL_MS;
  	ms->hunt_deadline = now + dwell;
-@@ -2321,4 +2332,143 @@
+@@ -2321,4 +2335,143 @@
  }
  
 +// Single-site Capacity Plus. LCN is a physical repeater, logical slots 1..16
@@ -98,7 +105,7 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +	call.u.grant.slot = (lsn & 1u) ? 1u : 2u;
 +	follow(ms, now, &call, c, true);
 +	ms->call.ours = src != 0;
-+	ms->cap_idle = false;
++	ms->cap.idle = false;
 +}
 +
 +// Voice activity is sent in two banks. Each bitmap is followed immediately by
@@ -136,14 +143,14 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +	ms->tscc = *home;
 +	if (ms->tscc.cc == T3_CC_ANY)
 +		ms->tscc.cc = cc;
-+	ms->cap_rest = rest;
++	ms->cap.rest = rest;
 +	ms->confirmed = true;
 +	if (ms->state == T3_FOLLOW)
 +		return; // save new rest information without interrupting a call
 +	ms->state = T3_CAMPED;
 +	ms->tscc_slots = (rest & 1u) ? 1u : 2u;
 +	ms->last_valid_ms = now;
-+	ms->cap_idle = idle && ms->tuned.lcn == home->lcn && ms->tuned.rx_hz == home->rx_hz &&
++	ms->cap.idle = idle && ms->tuned.lcn == home->lcn && ms->tuned.rx_hz == home->rx_hz &&
 +		       cc == ms->tscc.cc;
 +	if (target) {
 +		cap_follow(ms, now, target, dst, 0);
@@ -160,8 +167,8 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +	// Control status can be interleaved on the two timeslots. Only the
 +	// last seven octets belong to the section stream, even on continuation.
 +	uint8_t part = d[2] >> 6, rest = d[2] & 31u;
-+	t3_cap_frag_t *f = &ms->cap_frag[(d[2] >> 5) & 1u];
-+	ms->cap_idle = false;
++	t3_cap_frag_t *f = &ms->cap.frag[(d[2] >> 5) & 1u];
++	ms->cap.idle = false;
 +	if (part & 2u) {
 +		f->used = 0;
 +		f->rest = rest;
@@ -194,13 +201,13 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +static bool cap_ptt(t3_ms_t *ms, uint32_t now, uint32_t dst, bool group)
 +{
 +	if (!cap_tx_allowed(ms) || !group || !dst || dst > 255u || ms->state != T3_CAMPED ||
-+	    !ms->confirmed || !ms->cap_idle || since(now, ms->last_valid_ms, 3200u) ||
++	    !ms->confirmed || !ms->cap.idle || since(now, ms->last_valid_ms, 3200u) ||
 +	    !ms->tscc.tx_hz || ms->tuned.rx_hz != ms->tscc.rx_hz ||
-+	    ms->tuned.tx_hz != ms->tscc.tx_hz || ms->nq || !cap_chan(ms, ms->cap_rest))
++	    ms->tuned.tx_hz != ms->tscc.tx_hz || ms->nq || !cap_chan(ms, ms->cap.rest))
 +		return false;
 +	for (uint8_t i = 0; i < ms->cfg->ntg; i++) {
 +		if (ms->cfg->tg[i].id == dst && (ms->cfg->tg[i].flags & T3_TG_TALK)) {
-+			cap_follow(ms, now, ms->cap_rest, (uint8_t)dst, ms->cfg->own_id);
++			cap_follow(ms, now, ms->cap.rest, (uint8_t)dst, ms->cfg->own_id);
 +			return true;
 +		}
 +	}
@@ -209,7 +216,7 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +
  void t3_ms_rx(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t dt, uint8_t cc, const uint8_t d[T3_CSBK_BYTES])
  {
-@@ -2331,4 +2481,9 @@
+@@ -2331,4 +2484,9 @@
  	}
  	if (!cc_ok(ms, cc)) {
 +		return;
@@ -219,29 +226,29 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +			cap_rx(ms, now, cc, d);
  		return;
  	}
-@@ -2385,4 +2540,6 @@
+@@ -2385,4 +2543,6 @@
  void t3_ms_slc(t3_ms_t *ms, uint32_t now, uint32_t slc)
  {
 +	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
 +		return;
  	t3_sysparms_t sp;
  	if (ms->state == T3_OFF || ms->state == T3_FOLLOW || !since(now, ms->tuned_ms, T3_SETTLE_MS) ||
-@@ -2438,4 +2595,7 @@
+@@ -2438,4 +2598,7 @@
  void t3_ms_slot(t3_ms_t *ms, uint32_t now, uint8_t slot, bool at_known, bool at_busy)
  {
 +	if (ms->state == T3_CAMPED && (ms->cfg->opts & T3_OPT_CAPPLUS) &&
 +	    at_known && at_busy && slot == ms->tscc_slots)
-+		ms->cap_idle = false;
++		ms->cap.idle = false;
  	if (!may_send(ms) || ms->state == T3_OFF || ms->state == T3_HUNT || slot < 1 || slot > 2 ||
  	    !since(now, ms->tuned_ms, T3_SETTLE_MS)) {
-@@ -2500,4 +2660,6 @@
+@@ -2500,4 +2663,6 @@
  void t3_ms_call_burst(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t cc)
  {
 +	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
 +		return;
  	if (ms->state != T3_CAMPED || ms->vote.on || !ms->confirmed || ms->slc_here || slot < 1 || slot > 2 ||
  	    !(ms->tscc_slots & (1u << (slot - 1u))) || !cc_ok(ms, cc) || !since(now, ms->tuned_ms, T3_SETTLE_MS)) {
-@@ -2522,4 +2684,9 @@
+@@ -2522,4 +2687,9 @@
  		break;
  	case T3_CAMPED: {
 +		if (ms->cfg->opts & T3_OPT_CAPPLUS) {
@@ -251,14 +258,14 @@ diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
 +		}
  		if (ms->vote.on) {
  			if (ms->nq == 0 && !before(now, ms->vote.until)) {
-@@ -2641,4 +2808,6 @@
+@@ -2641,4 +2811,6 @@
  bool t3_ms_request(t3_ms_t *ms, uint32_t now, uint32_t dst, bool group, bool emergency)
  {
 +	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
 +		return !emergency && cap_ptt(ms, now, dst, group);
  	bool bad = dst == T3_ID_NULL || dial_bad(ms, dst, group);
  	if (bad || ms->ax.state != T3_AX_IDLE || !may_ask(ms)) {
-@@ -2924,4 +3093,6 @@
+@@ -2924,4 +3096,6 @@
  bool t3_ms_can_talk(const t3_ms_t *ms)
  {
 +	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
@@ -275,7 +282,7 @@ diff --git a/core/dmr/trunk/t3_ms.h b/core/dmr/trunk/t3_ms.h
 +#define T3_OPT_CAPPLUS_TX    0x0800u // separate explicit permission for group PTT
  #define T3_OPT_LISTEN_ONLY	0x0001	// never transmit (and so never register)
  #define T3_OPT_ALLCALL		0x0002	// follow all-calls (ALLMSID, ALLMSIDL, ALLMSIDZ)
-@@ -274,5 +276,13 @@
+@@ -274,4 +276,9 @@
  
  typedef struct {
 +	uint32_t at;
@@ -284,11 +291,31 @@ diff --git a/core/dmr/trunk/t3_ms.h b/core/dmr/trunk/t3_ms.h
 +
 +typedef struct {
  	const t3_cfg_t *cfg;
-+	t3_cap_frag_t cap_frag[2];
-+	uint8_t cap_rest;
-+	bool cap_idle;
  	t3_auth_t auth;		// cfg->auth, with model and net filled in by T3_OPT_LEARN_SYSCODE
- 	bool auth_learned;
+@@ -310,10 +317,17 @@
+ 	uint32_t data_end_ms;	// not 0: the radio's single data item is over, the call ends then (t3_ms_data_done)
+ 
+-	// MBC assembly, per slot
+-	struct {
+-		bool open;
+-		t3_csbk_t hdr;
+-		uint32_t ms;
+-	} mbc[2];
++	// One protocol per system. The two assemblers are mutually exclusive.
++	union {
++		struct {
++			bool open;
++			t3_csbk_t hdr;
++			uint32_t ms;
++		} mbc[2];
++		struct {
++			t3_cap_frag_t frag[2];
++			uint8_t rest;
++			bool idle;
++		} cap;
++	};
+ 
+ 	t3_call_t call;
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
@@ -522,7 +549,7 @@ diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
 +	CHECK(m.state == T3_HUNT, "Cap+ wrong FID");
 +	idle[1] = 0x10;
 +	cp_block(&m, 100, idle, CC);
-+	CHECK(m.state == T3_CAMPED && m.cap_idle, "Cap+ idle");
++	CHECK(m.state == T3_CAMPED && m.cap.idle, "Cap+ idle");
 +	CHECK(!t3_ms_request(&m, 110, 42, true, false), "Cap+ receive only");
 +	cp_block(&m, 120, moved, CC);
 +	CHECK(t3_ms_poll(&m, 120, &a) && a.chan.lcn == 2 && !a.payload, "Cap+ rest moved");
@@ -536,7 +563,7 @@ diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
 +	uint8_t first[12] = {0xbe,0x10,0x81,0xfc,1,2,3,4,5,6};
 +	uint8_t last[12] = {0xbe,0x10,0x41,1,42};
 +	cp_block(&m, 450, last, CC);
-+	CHECK(m.state == T3_CAMPED && !m.cap_idle, "Cap+ orphan");
++	CHECK(m.state == T3_CAMPED && !m.cap.idle, "Cap+ orphan");
 +	cp_block(&m, 460, first, CC);
 +	cp_block(&m, 1100, last, CC);
 +	CHECK(m.state == T3_CAMPED, "Cap+ stale fragment");
@@ -555,7 +582,7 @@ diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
 +	CHECK(!t3_ms_request(&m, 1430, 41, true, false), "Cap+ not a talk target");
 +	CHECK(!t3_ms_request(&m, 4700, 42, true, false), "Cap+ stale idle");
 +	t3_ms_slot(&m, 4701, 1, true, true);
-+	CHECK(!m.cap_idle, "Cap+ busy AT clears the permission");
++	CHECK(!m.cap.idle, "Cap+ busy AT clears the permission");
 +	cp_block(&m, 4710, idle, CC);
 +#if CONFIG_DMR_TRUNK_TX
 +	CHECK(t3_ms_request(&m, 4720, 42, true, false), "Cap+ group PTT");
