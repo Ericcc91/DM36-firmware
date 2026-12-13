@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         write_test = tree / "tests/release-file-write.test.mjs"
         write_test.write_bytes((ASSETS / "file-write.test.mjs").read_bytes())
         subprocess.run(["node", "--test", str(test_path), str(write_test)], check=True)
+        git("apply", str(ASSETS / "capacity-plus.patch"))
+        shutil.copyfile(ASSETS / "capacity-plus.test.mjs", tree / "tests/capacity-plus.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/capacity-plus.test.mjs")], check=True)
         shutil.copyfile(ASSETS / "p25-adp.test.mjs", tree / "tests/p25-adp.test.mjs")
         subprocess.run(["node", "--test", str(tree / "tests/p25-adp.test.mjs")], check=True)
         paths = ["LICENSE", "NOTICE", "codeplug/index.html", "en/codeplug/index.html", "manifest.webmanifest"]

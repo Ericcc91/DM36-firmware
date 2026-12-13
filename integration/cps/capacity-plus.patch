@@ -1,0 +1,39 @@
+diff --git a/static/js/codeplug/mode_t3.js b/static/js/codeplug/mode_t3.js
+--- a/static/js/codeplug/mode_t3.js
++++ b/static/js/codeplug/mode_t3.js
+@@ -17,4 +17,5 @@
+ // The options word (1): the bits the editor knows, by field. Others are kept as stored
+ export const OPTS = {
++	capPlus: 0x4000, capPlusTx: 0x0800,
+ 	allCalls: 0x0002, emergencyAny: 0x0004, followAll: 0x0008, learnSystem: 0x0010, privateCalls: 0x0020,
+ 	registerTalkgroups: 0x0040, acceptAls: 0x0080, acceptKill: 0x0100, noRoaming: 0x0200, acceptStun: 0x0400,
+@@ -83,8 +84,8 @@
+ const range = (lo, hi) => ({ type: "int", min: lo, max: hi });
+ // Each option's section in the system form, and its help (editor.t3.opt.<key>_help) where it has one
+-const OPT_SECTION = { learnSystem: "identity", allCalls: "calls", emergencyAny: "calls", followAll: "calls", privateCalls: "calls",
++const OPT_SECTION = { capPlus: "radio", capPlusTx: "radio", learnSystem: "identity", allCalls: "calls", emergencyAny: "calls", followAll: "calls", privateCalls: "calls",
+ 	registerTalkgroups: "radio", ipGateway: "radio", acceptAls: "commands", acceptKill: "commands", acceptStun: "commands",
+ 	noRoaming: "roaming" };
+-const OPT_HELP = new Set(["learnSystem", "allCalls", "followAll", "registerTalkgroups", "ipGateway", "acceptAls", "acceptKill",
++const OPT_HELP = new Set(["capPlus", "capPlusTx", "learnSystem", "allCalls", "followAll", "registerTalkgroups", "ipGateway", "acceptAls", "acceptKill",
+ 	"acceptStun", "noRoaming"]);
+ const optionFields = (section) => Object.keys(OPTS).filter((k) => OPT_SECTION[k] === section).map((k) =>
+@@ -170,5 +171,17 @@
+ 		if (f.sites.some((x) => !Number.isInteger(x) || x < 0 || x > siteMax(f.model))) problem.err("sites", "range", { min: 0, max: siteMax(f.model) });
+ 		const ctrl = chans.filter((c) => c.control).length;
+-		if (ctrl > T3_CTRL) problem.warn("entries", "t3_ctrl_extra", { max: T3_CTRL });
++		if ((f.capPlusTx && (!f.capPlus || !s.tx)) || (f.capPlus && f.dialGroups))
++			problem.err("capPlusTx", "cap_access");
++		if (f.capPlus) {
++			const rows = chans.filter(c => c.cls === 0);
++			if (!rows.some(c => c.control) || new Set(rows.map(c => c.chan)).size !== rows.length ||
++			    new Set(rows.map(c => c.rxHz)).size !== rows.length ||
++			    rows.some(c => !Number.isInteger(c.chan) || c.chan < 1 || c.chan > 8 ||
++			        !(c.rxHz > 0) || (f.capPlusTx && !(c.txHz > 0))))
++				problem.err("entries", "cap_plan");
++			if (f.capPlusTx && !(Number.isInteger(s.ownId) && s.ownId > 0 && s.ownId <= 65535))
++				problem.err("ownId", "range", { min: 1, max: 65535 });
++		}
++		if (!f.capPlus && ctrl > T3_CTRL) problem.warn("entries", "t3_ctrl_extra", { max: T3_CTRL });
+ 		if (s.ownId > ID_MAX) problem.err("ownId", "range", { min: 0, max: ID_MAX });
+ 	},

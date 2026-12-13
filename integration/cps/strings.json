@@ -6,7 +6,13 @@
     "editor.col.crc_rejects": "Rechazos CRC",
     "editor.crc.unchecked": "LC de voz sin verificar",
     "editor.p25.list_scope": "Los contactos 33–64 son para P25 troncal",
-    "editor.m17.dest_help": "Indicativo, reflector o servicio M17 (por ejemplo, #PARROT). Máximo 9 caracteres. Vacío o ALL envía a todos."
+    "editor.m17.dest_help": "Indicativo, reflector o servicio M17 (por ejemplo, #PARROT). Máximo 9 caracteres. Vacío o ALL envía a todos.",
+    "editor.t3.opt.capPlus": "Motorola Capacity Plus (experimental)",
+    "editor.t3.opt.capPlus_help": "Un solo sitio. Configura cada repetidor como LCN 1–8 con su código de color. Marca al menos uno como control. El radio seguirá el canal de reposo.",
+    "editor.t3.opt.capPlusTx": "Permitir PTT de grupo en Capacity Plus",
+    "editor.t3.opt.capPlusTx_help": "Solo en redes propias o autorizadas. Requiere TX del sistema y del canal, ID de radio 1–65535, grupo 1–255 y frecuencias RX y TX explícitas.",
+    "editor.problem.cap_access": "Activa Capacity Plus y la transmisión del sistema antes de permitir el PTT de grupo. Desactiva la marcación ETSI.",
+    "editor.problem.cap_plan": "Usa LCN únicos del 1 al 8 con frecuencias RX distintas, marca un canal de control e introduce las frecuencias TX para transmitir."
   },
   "en": {
     "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
@@ -15,6 +21,12 @@
     "editor.col.crc_rejects": "CRC rejects",
     "editor.crc.unchecked": "Unchecked voice LC",
     "editor.p25.list_scope": "Members 33–64 are for P25 trunking",
-    "editor.m17.dest_help": "Enter a call sign, reflector or M17 service such as #PARROT, up to 9 characters. Blank or ALL broadcasts."
+    "editor.m17.dest_help": "Enter a call sign, reflector or M17 service such as #PARROT, up to 9 characters. Blank or ALL broadcasts.",
+    "editor.t3.opt.capPlus": "Motorola Capacity Plus (experimental)",
+    "editor.t3.opt.capPlus_help": "Single site. Enter each repeater as LCN 1–8 with its color code. Mark at least one as control. The radio tracks the rest channel.",
+    "editor.t3.opt.capPlusTx": "Allow Capacity Plus group PTT",
+    "editor.t3.opt.capPlusTx_help": "Only on your own or authorized networks. Requires system and channel TX, radio ID 1–65535, group 1–255 and explicit RX and TX frequencies.",
+    "editor.problem.cap_access": "Enable Capacity Plus and system TX before allowing group PTT. Disable ETSI group dialing.",
+    "editor.problem.cap_plan": "Use distinct LCNs 1–8 with unique receive frequencies, mark a control channel and set each uplink frequency to transmit."
   }
 }

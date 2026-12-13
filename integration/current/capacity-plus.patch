@@ -1,0 +1,602 @@
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -653,4 +653,6 @@
+ 		return;
+ 	dmr_lc_unpack(lc, &l);
++	if (s.cfg.capplus && (l.flco != DMR_FLCO_GROUP_VOICE || l.dst != s.cfg.talk_target.id))
++		return;
+ 
+ 	bool continuing = s.rx != RXC_NONE;
+@@ -1664,4 +1666,9 @@
+ 			 !s.modem->tx_listen_gaps;
+ 	s.tx_heard_ms = now;	// the drop check's reference until the repeater is heard
++	if (s.cfg.capplus && (t.private_call || !t.id || t.id > 255u || t.id != s.cfg.talk_target.id ||
++	    !s.cfg.own_id || s.cfg.own_id > 65535u)) {
++		tx_deny(DMR_TX_ERR_REJECTED);
++		return;
++	}
+ 	dmr_lc_pack(&l, s.tx_lc);
+ 	s.modem->set_embedded_lc(s.tx_lc);
+@@ -2287,5 +2294,5 @@
+ {
+ 	bool rf_change = !s.configured || cfg->cc != s.cfg.cc || cfg->ts != s.cfg.ts || cfg->rmo != s.cfg.rmo ||
+-			 cfg->access != s.cfg.access || cfg->trunked != s.cfg.trunked ||
++			 cfg->access != s.cfg.access || cfg->trunked != s.cfg.trunked || cfg->capplus != s.cfg.capplus ||
+ 			 cfg->own_id != s.cfg.own_id || cfg->sfr_user != s.cfg.sfr_user || cfg->tx_sync != s.cfg.tx_sync ||
+ 			 cfg->rx_sync != s.cfg.rx_sync || cfg->sfr_rx != s.cfg.sfr_rx || cfg->cc2 != s.cfg.cc2 ||
+diff --git a/core/dmr/call/dmr_call.h b/core/dmr/call/dmr_call.h
+--- a/core/dmr/call/dmr_call.h
++++ b/core/dmr/call/dmr_call.h
+@@ -104,4 +104,5 @@
+ 	uint8_t ts;			// 1 or 2
+ 	bool rmo;			// through a repeater (BS sync, BS activation, terminators not trusted for call end)
++	bool capplus;		// Capacity Plus group voice headers on a selected system
+ 	bool trunked;		// Tier III owns access: aligned transmission, never conventional BS activation
+ 	dmr_target_t talk_target;
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -53,5 +53,5 @@
+ static bool may_send(const t3_ms_t *ms)
+ {
+-	return CONFIG_DMR_TRUNK_TX && !(ms->cfg->opts & T3_OPT_LISTEN_ONLY);
++	return CONFIG_DMR_TRUNK_TX && !(ms->cfg->opts & (T3_OPT_LISTEN_ONLY | T3_OPT_CAPPLUS));
+ }
+ 
+@@ -96,6 +96,11 @@
+ 	a.payload = payload;
+ 	push(ms, &a);
+-	ms->mbc[0].open = false;
+-	ms->mbc[1].open = false;
++	if (ms->cfg->opts & T3_OPT_CAPPLUS) {
++		ms->cap.frag[0].used = ms->cap.frag[1].used = 0;
++		ms->cap.idle = false;
++	} else {
++		ms->mbc[0].open = false;
++		ms->mbc[1].open = false;
++	}
+ 	ms->udt_rx.open = false;
+ 	ms->slc_foreign = 0;
+@@ -182,4 +187,13 @@
+ static void hunt_next(t3_ms_t *ms, uint32_t now)
+ {
++	if ((ms->cfg->opts & T3_OPT_CAPPLUS) && ms->cfg->plan.ntable) {
++		const t3_plan_t *p = &ms->cfg->plan;
++		// Each mapped carrier may become the rest carrier.
++		ms->hunt_deadline = now + 2600u;
++		if (ms->hunt_idx >= p->ntable)
++			ms->hunt_idx = 0;
++		tune(ms, now, &p->table[ms->hunt_idx++], 0, false);
++		return;
++	}
+ 	uint32_t dwell = T3_DWELL_MS;
+ 	ms->hunt_deadline = now + dwell;
+@@ -2321,4 +2335,143 @@
+ }
+ 
++// Single-site Capacity Plus. LCN is a physical repeater, logical slots 1..16
++// alternate TS1 and TS2. Never infer a transmit frequency from an RF message.
++static const t3_chan_t *cap_chan(const t3_ms_t *ms, uint8_t lsn)
++{
++	const t3_plan_t *p = &ms->cfg->plan;
++	const t3_chan_t *match = NULL;
++	if (!lsn || lsn > 16 || !p->table)
++		return NULL;
++	for (uint16_t i = 0; i < p->ntable; i++) {
++		const t3_chan_t *c = &p->table[i];
++		if (c->lcn != (lsn + 1u) / 2u)
++			continue;
++		if (match || !c->rx_hz)
++			return NULL;
++		match = c;
++	}
++	return match;
++}
++
++static void cap_follow(t3_ms_t *ms, uint32_t now, uint8_t lsn, uint8_t tg, uint32_t src)
++{
++	const t3_chan_t *c = cap_chan(ms, lsn);
++	if (!c)
++		return;
++	t3_csbk_t call = { .op = T3_OP_TV_GRANT };
++	call.u.grant.dst = tg;
++	call.u.grant.src = src;
++	call.u.grant.slot = (lsn & 1u) ? 1u : 2u;
++	follow(ms, now, &call, c, true);
++	ms->call.ours = src != 0;
++	ms->cap.idle = false;
++}
++
++// Voice activity is sent in two banks. Each bitmap is followed immediately by
++// one octet per set bit, in logical slot order. Validate both banks before tuning.
++static void cap_status(t3_ms_t *ms, uint32_t now, uint8_t cc, uint8_t rest, const uint8_t *v, unsigned len)
++{
++	const t3_chan_t *home = cap_chan(ms, rest);
++	if (!home)
++		return;
++	uint8_t target = 0, dst = 0;
++	bool idle = true;
++	unsigned pos = 0;
++	for (unsigned bank = 0; bank < 2; bank++) {
++		if (pos >= len)
++			return;
++		unsigned mask = v[pos++];
++		for (unsigned i = 0; i < 8; i++) {
++			if (!(mask & (0x80u >> i)))
++				continue;
++			if (pos >= len || v[pos] == 0)
++				return;
++			uint8_t tg = v[pos++], lsn = (uint8_t)(bank * 8u + i + 1u);
++			if (lsn == rest)
++				idle = false;
++			if (!target && t3_ms_wants_group(ms, tg, false) && cap_chan(ms, lsn)) {
++				target = lsn;
++				dst = tg;
++			}
++		}
++	}
++	// An unparsed data/private activity report is never permission to key.
++	for (; pos < len; pos++)
++		if (v[pos])
++			idle = false;
++	ms->tscc = *home;
++	if (ms->tscc.cc == T3_CC_ANY)
++		ms->tscc.cc = cc;
++	ms->cap.rest = rest;
++	ms->confirmed = true;
++	if (ms->state == T3_FOLLOW)
++		return; // save new rest information without interrupting a call
++	ms->state = T3_CAMPED;
++	ms->tscc_slots = (rest & 1u) ? 1u : 2u;
++	ms->last_valid_ms = now;
++	ms->cap.idle = idle && ms->tuned.lcn == home->lcn && ms->tuned.rx_hz == home->rx_hz &&
++		       cc == ms->tscc.cc;
++	if (target) {
++		cap_follow(ms, now, target, dst, 0);
++	} else if (ms->tuned.rx_hz != home->rx_hz || ms->tuned.lcn != home->lcn) {
++		tune(ms, now, &ms->tscc, 0, false);
++	}
++}
++
++static void cap_rx(t3_ms_t *ms, uint32_t now, uint8_t cc, const uint8_t *d)
++{
++	if (cc > 15 || (d[0] & 0x7fu) != 0x3eu || d[1] != 0x10u ||
++	    !t3_crc_ok(d, T3_CRC_MASK_CSBK))
++		return;
++	// Control status can be interleaved on the two timeslots. Only the
++	// last seven octets belong to the section stream, even on continuation.
++	uint8_t part = d[2] >> 6, rest = d[2] & 31u;
++	t3_cap_frag_t *f = &ms->cap.frag[(d[2] >> 5) & 1u];
++	ms->cap.idle = false;
++	if (part & 2u) {
++		f->used = 0;
++		f->rest = rest;
++		f->cc = cc;
++	} else if (!f->used || f->rest != rest || f->cc != cc || since(now, f->at, 600u)) {
++		f->used = 0;
++		return;
++	}
++	if (f->used + 7u > sizeof f->data) {
++		f->used = 0;
++		return;
++	}
++	memcpy(f->data + f->used, d + 3, 7);
++	f->used += 7;
++	f->at = now;
++	if (part & 1u) {
++		unsigned n = f->used;
++		f->used = 0;
++		cap_status(ms, now, cc, rest, f->data, n);
++	}
++}
++
++static bool cap_tx_allowed(const t3_ms_t *ms)
++{
++	return CONFIG_DMR_TRUNK_TX && !(ms->cfg->opts & T3_OPT_LISTEN_ONLY) &&
++	       (ms->cfg->opts & T3_OPT_CAPPLUS_TX) && !ms->killed && !ms->stunned &&
++	       ms->cfg->own_id && ms->cfg->own_id <= 65535u;
++}
++
++static bool cap_ptt(t3_ms_t *ms, uint32_t now, uint32_t dst, bool group)
++{
++	if (!cap_tx_allowed(ms) || !group || !dst || dst > 255u || ms->state != T3_CAMPED ||
++	    !ms->confirmed || !ms->cap.idle || since(now, ms->last_valid_ms, 3200u) ||
++	    !ms->tscc.tx_hz || ms->tuned.rx_hz != ms->tscc.rx_hz ||
++	    ms->tuned.tx_hz != ms->tscc.tx_hz || ms->nq || !cap_chan(ms, ms->cap.rest))
++		return false;
++	for (uint8_t i = 0; i < ms->cfg->ntg; i++) {
++		if (ms->cfg->tg[i].id == dst && (ms->cfg->tg[i].flags & T3_TG_TALK)) {
++			cap_follow(ms, now, ms->cap.rest, (uint8_t)dst, ms->cfg->own_id);
++			return true;
++		}
++	}
++	return false;
++}
++
+ void t3_ms_rx(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t dt, uint8_t cc, const uint8_t d[T3_CSBK_BYTES])
+ {
+@@ -2331,4 +2484,9 @@
+ 	}
+ 	if (!cc_ok(ms, cc)) {
++		return;
++	}
++	if (ms->cfg->opts & T3_OPT_CAPPLUS) {
++		if (dt == T3_DT_CSBK)
++			cap_rx(ms, now, cc, d);
+ 		return;
+ 	}
+@@ -2385,4 +2543,6 @@
+ void t3_ms_slc(t3_ms_t *ms, uint32_t now, uint32_t slc)
+ {
++	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
++		return;
+ 	t3_sysparms_t sp;
+ 	if (ms->state == T3_OFF || ms->state == T3_FOLLOW || !since(now, ms->tuned_ms, T3_SETTLE_MS) ||
+@@ -2438,4 +2598,7 @@
+ void t3_ms_slot(t3_ms_t *ms, uint32_t now, uint8_t slot, bool at_known, bool at_busy)
+ {
++	if (ms->state == T3_CAMPED && (ms->cfg->opts & T3_OPT_CAPPLUS) &&
++	    at_known && at_busy && slot == ms->tscc_slots)
++		ms->cap.idle = false;
+ 	if (!may_send(ms) || ms->state == T3_OFF || ms->state == T3_HUNT || slot < 1 || slot > 2 ||
+ 	    !since(now, ms->tuned_ms, T3_SETTLE_MS)) {
+@@ -2500,4 +2663,6 @@
+ void t3_ms_call_burst(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t cc)
+ {
++	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
++		return;
+ 	if (ms->state != T3_CAMPED || ms->vote.on || !ms->confirmed || ms->slc_here || slot < 1 || slot > 2 ||
+ 	    !(ms->tscc_slots & (1u << (slot - 1u))) || !cc_ok(ms, cc) || !since(now, ms->tuned_ms, T3_SETTLE_MS)) {
+@@ -2522,4 +2687,9 @@
+ 		break;
+ 	case T3_CAMPED: {
++		if (ms->cfg->opts & T3_OPT_CAPPLUS) {
++			if (since(now, ms->last_valid_ms, T3_NOSIG_MS))
++				enter_hunt(ms, now, false);
++			break;
++		}
+ 		if (ms->vote.on) {
+ 			if (ms->nq == 0 && !before(now, ms->vote.until)) {
+@@ -2641,4 +2811,6 @@
+ bool t3_ms_request(t3_ms_t *ms, uint32_t now, uint32_t dst, bool group, bool emergency)
+ {
++	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
++		return !emergency && cap_ptt(ms, now, dst, group);
+ 	bool bad = dst == T3_ID_NULL || dial_bad(ms, dst, group);
+ 	if (bad || ms->ax.state != T3_AX_IDLE || !may_ask(ms)) {
+@@ -2924,4 +3096,6 @@
+ bool t3_ms_can_talk(const t3_ms_t *ms)
+ {
++	if (ms->state != T3_OFF && (ms->cfg->opts & T3_OPT_CAPPLUS))
++		return ms->state == T3_FOLLOW && ms->call.ours && cap_tx_allowed(ms);
+ 	// The PTT stays off on a broadcast or all-call the radio didn't make (6.6.2.3.2.4, 6.6.2.5) and while P_PROTECT
+ 	// disables it
+diff --git a/core/dmr/trunk/t3_ms.h b/core/dmr/trunk/t3_ms.h
+--- a/core/dmr/trunk/t3_ms.h
++++ b/core/dmr/trunk/t3_ms.h
+@@ -49,4 +49,6 @@
+ 
+ // System options
++#define T3_OPT_CAPPLUS       0x4000u // single-site Capacity Plus
++#define T3_OPT_CAPPLUS_TX    0x0800u // separate explicit permission for group PTT
+ #define T3_OPT_LISTEN_ONLY	0x0001	// never transmit (and so never register)
+ #define T3_OPT_ALLCALL		0x0002	// follow all-calls (ALLMSID, ALLMSIDL, ALLMSIDZ)
+@@ -274,4 +276,9 @@
+ 
+ typedef struct {
++	uint32_t at;
++	uint8_t data[21], used, cc, rest;
++} t3_cap_frag_t;
++
++typedef struct {
+ 	const t3_cfg_t *cfg;
+ 	t3_auth_t auth;		// cfg->auth, with model and net filled in by T3_OPT_LEARN_SYSCODE
+@@ -310,10 +317,17 @@
+ 	uint32_t data_end_ms;	// not 0: the radio's single data item is over, the call ends then (t3_ms_data_done)
+ 
+-	// MBC assembly, per slot
+-	struct {
+-		bool open;
+-		t3_csbk_t hdr;
+-		uint32_t ms;
+-	} mbc[2];
++	// One protocol per system. The two assemblers are mutually exclusive.
++	union {
++		struct {
++			bool open;
++			t3_csbk_t hdr;
++			uint32_t ms;
++		} mbc[2];
++		struct {
++			t3_cap_frag_t frag[2];
++			uint8_t rest;
++			bool idle;
++		} cap;
++	};
+ 
+ 	t3_call_t call;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -2299,4 +2299,7 @@
+ 		// system's color code, while the other slot carries another call
+ 		cfg.listen.any_cc = cfg.listen.both_ts = false;
++		cfg.capplus = (t3s.cfg.opts & T3_OPT_CAPPLUS) != 0;
++		if (cfg.capplus)
++			cfg.tx_fid = 0x10;
+ 		if (t3m.state == T3_FOLLOW) {
+ 			const t3_call_t *c = &t3m.call;
+@@ -3901,5 +3904,8 @@
+ 	// TV_Inactive measures signal quality (6.6.2.3.2.9 a): every burst with a sync counts, a hang's idles included
+ 	if (slot != 0) {
+-		t3_ms_activity(&t3m, now_ms, slot);
++		if (!(t3s.cfg.opts & T3_OPT_CAPPLUS) ||
++		    ((b->kind == DMR_BURST_VOICE || b->kind == DMR_BURST_VOICE_LC_HEADER) &&
++		     (b->cc == sm->t3_cc || b->cc == T3_CC_ANY)))
++			t3_ms_activity(&t3m, now_ms, slot);
+ 		if (b->kind == DMR_BURST_VOICE || b->kind == DMR_BURST_VOICE_LC_HEADER || b->kind == DMR_BURST_TERMINATOR_LC) {
+ 			t3_ms_call_burst(&t3m, now_ms, slot, b->cc);
+@@ -3938,5 +3944,5 @@
+ 		const uint8_t *data = b->payload;
+ 		uint8_t recovered[T3_CSBK_BYTES];
+-		if (!b->crc_ok && sm->t3_recheck && (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) &&
++		if (!b->crc_ok && !(t3s.cfg.opts & T3_OPT_CAPPLUS) && sm->t3_recheck && (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) &&
+ 		    (b->kind == DMR_BURST_CSBK || b->kind == DMR_BURST_MBC_HEADER)) {
+ 			memcpy(recovered, data, sizeof recovered);
+@@ -4609,4 +4615,9 @@
+ 		return false;
+ 	}
++	if ((t3s.cfg.opts & T3_OPT_CAPPLUS) && t3m.state == T3_FOLLOW &&
++	    !t3m.call.ours) {
++		deny(sm, TXDENY_BUSY);
++		return true;
++	}
+ 	if (t3_ms_can_talk(&t3m)) {
+ 		sm->t3_talking = true;
+@@ -4644,4 +4655,6 @@
+ 	}
+ #endif
++	if ((t3s.cfg.opts & T3_OPT_CAPPLUS) && t3m.state == T3_FOLLOW)
++		t3m.call.ours = false;
+ 	sm->t3_talking = false;
+ 	(void)now_ms;
+diff --git a/core/radio/radio_trunk_cp.c b/core/radio/radio_trunk_cp.c
+--- a/core/radio/radio_trunk_cp.c
++++ b/core/radio/radio_trunk_cp.c
+@@ -85,4 +85,7 @@
+ 	s->cc = v[4] & 0x0Fu;
+ 	uint16_t opts = rd16(&v[5]);
++	bool cap = (opts & T3_OPT_CAPPLUS) != 0;
++	if (cap)
++		opts &= T3_OPT_CAPPLUS | T3_OPT_CAPPLUS_TX | T3_OPT_MONITOR;
+ 	// The transmit side is the header's flag: a record without it (a zeroed one too) never registers or transmits
+ 	c->opts = (uint16_t)((opts & CP_OPTS) | ((h.flags & CODEPLUG_SYS_TX) != 0 ? 0u : T3_OPT_LISTEN_ONLY));
+@@ -94,4 +97,12 @@
+ 	s->fb_chan = h.fb_chan;
+ 	s->fb_check = h.fb_check;
++	if (cap) {
++		c->opts |= T3_OPT_CAPPLUS | T3_OPT_NO_ROAM;
++		if ((opts & T3_OPT_CAPPLUS_TX) && c->own_id && c->own_id <= 65535u)
++			c->opts |= T3_OPT_CAPPLUS_TX;
++		else
++			c->opts |= T3_OPT_LISTEN_ONLY;
++		s->fb_chan = s->fb_check = 0;
++	}
+ 	c->plan.fixed.base_hz = rd32(&v[8]);
+ 	c->plan.fixed.first = rd16(&v[12]);
+@@ -138,4 +149,13 @@
+ 		}
+ 		t3_chan_t ch = { .lcn = rd16(&r[0]), .rx_hz = rd32(&r[2]), .tx_hz = rd32(&r[6]), .cc = r[10] };
++		if (cap) {
++			if (!ch.rx_hz || !ch.lcn || ch.lcn > 8 || (ch.cc != T3_CC_ANY && ch.cc > 15))
++				return false;
++			if (ch.cc == T3_CC_ANY)
++				ch.cc = s->cc;
++			for (unsigned j = 0; j < s->nchans; j++)
++				if (s->chans[j].lcn == ch.lcn || s->chans[j].rx_hz == ch.rx_hz)
++					return false;
++		}
+ 		s->chans[s->nchans++] = ch;
+ 		if ((e.flags & CODEPLUG_ENTRY_CONTROL) != 0 && c->nctrl < T3_CTRL_MAX) {
+@@ -282,4 +302,6 @@
+ {
+ 	codeplug_tag_t t;
++	if (s->cfg.opts & T3_OPT_CAPPLUS)
++		return 0;
+ 	uint16_t n = s->fb_chan, check = s->fb_check;
+ 	if (codeplug_tag_read(number, &t)) {
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -3863,6 +3863,32 @@
+ #endif
+ 
++static void test_capplus_voice(void)
++{
++	dmr_call_config_t c = base_cfg();
++	c.capplus = c.trunked = c.listen.hear_all = true;
++	c.talk_target.id = 42;
++	uint8_t lc[9];
++	unsigned frame = 0;
++	setup(&c);
++	mk_lc(lc, DMR_FLCO_GROUP_VOICE, 43, 1234);
++	lc[1] = 0x10;
++	rx_call(lc, 1, true, 0, 2, true, &frame);
++	CHECK(!sink_log.begins && !sink_log.frames);
++	for (int hdr = 0; hdr <= 1; hdr++) {
++		setup(&c);
++		mk_lc(lc, DMR_FLCO_GROUP_VOICE, 42, 1234);
++		lc[1] = 0x10;
++		rx_call(lc, 1, hdr, 0, 3, false, &frame);
++		CHECK(sink_log.begins == 1 && sink_log.frames > 0);
++		CHECK(V()->caller.src == 1234 && V()->caller.dst == 42);
++		rx_header(lc, 1, 0, DMR_SYNC_MS, true);
++		run_ms(90);
++		CHECK(V()->phase != DMR_CALL_PHASE_RX_VOICE);
++	}
++}
++
+ int main(void)
+ {
++	test_capplus_voice();
+ 	test_lc_pack();
+ 	test_rs129();
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -11459,5 +11459,5 @@
+ // block's options, plus two bits these tests give the header's flags with: 0x0800 the system needs a key,
+ // T3_OPT_LISTEN_ONLY no transmit side
+-#define T3_CP_NEEDS_KEY	0x0800u
++#define T3_CP_NEEDS_KEY	0x8000u
+ #define SYS_IP_GW	0x1000u
+ static void t3_cp_system(uint8_t n, uint16_t opts, uint8_t hold_s, uint16_t fb_chan, const char *fb_name)
+@@ -11470,4 +11470,5 @@
+ 			 ((opts & T3_OPT_LISTEN_ONLY) != 0 ? 0u : CODEPLUG_SYS_TX));
+ 	v[3] = 4;			// the identity: model, NET, category
++	if (opts & T3_OPT_CAPPLUS) v[4] = 4;
+ 	v[8] = (uint8_t)fb_chan;
+ 	v[9] = (uint8_t)(fb_chan >> 8);
+@@ -11903,4 +11904,42 @@
+ 	t3_site_run(120);
+ 	CHECK(sim.air_count == air);
++}
++
++static void test_capplus_ptt(void)
++{
++	for (unsigned mode = 0; mode < 4; mode++) {
++		t3_cp_zone(T3_OPT_CAPPLUS | (mode ? T3_OPT_CAPPLUS_TX : 0) |
++			   (mode == 2 ? T3_OPT_LISTEN_ONLY : 0), 0, 0, NULL);
++		if (mode == 1)
++			t3_cp_tag_flags(7, 0, 0);
++		req(RREQ_ZONE, 2);
++		req(RREQ_ZONE_POS, 0);
++		run(200);
++		unsigned air = sim.air_count;
++		uint8_t idle[12] = {0xbe, 0x10, 0xc2};
++		t3_crc_append(idle, T3_CRC_MASK_CSBK);
++		t3_data_rx(DMR_BURST_CSBK, idle, 2);
++		run(90);
++		CHECK(radio_t3v.state == T3_CAMPED && sim.air_count == air);
++		req(RREQ_PTT, 1);
++		run(600);
++		if (mode == 3) {
++			bool header = false;
++			for (unsigned i = air; i < sim.air_count; i++) {
++				CHECK(sim.air[i].kind != DMR_BURST_CSBK);
++				if (sim.air[i].kind == DMR_BURST_VOICE_LC_HEADER) {
++					const uint8_t *lc = sim.air[i].payload;
++					header = lc[1] == 0x10 && lc[5] == 201 && lc[8] == 4;
++				}
++			}
++			CHECK(header && sm.view.ch.timeslot == 2 && sm.view.state == RS_TX);
++		} else {
++			CHECK(sim.air_count == air && sm.view.state != RS_TX);
++		}
++		req(RREQ_PTT, 0);
++		run(3200);
++		CHECK(sm.view.state != RS_TX && radio_t3v.state != T3_FOLLOW);
++		t3_cp_done();
++	}
+ }
+ 
+@@ -14460,4 +14499,5 @@
+ 	test_t3_power_save();
+ 	test_t3_channels();
++	test_capplus_ptt();
+ 	test_t3_never_keys();
+ 	test_t3_radio_id();
+diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
+--- a/tests/host/t3MsTest.c
++++ b/tests/host/t3MsTest.c
+@@ -904,6 +904,89 @@
+ }
+ 
++static void cp_block(t3_ms_t *m, uint32_t now, uint8_t *p, uint8_t color)
++{
++	t3_crc_append(p, T3_CRC_MASK_CSBK);
++	t3_ms_rx(m, now, 1, T3_DT_CSBK, color, p);
++}
++
++static void test_capacity_plus(void)
++{
++	t3_ms_t m;
++	t3_act_t a;
++	setup();
++	cfg.own_id = 1234;
++	cfg.opts = T3_OPT_CAPPLUS | T3_OPT_LISTEN_ONLY;
++	cfg.nctrl = 1;
++	cfg.ctrl[0] = (t3_chan_t){ .lcn = 1, .rx_hz = RX(1), .tx_hz = RX(1) + 5000000u, .cc = CC };
++	cfg.ctrl[1] = (t3_chan_t){ .lcn = 2, .rx_hz = RX(2), .tx_hz = RX(2) + 5000000u, .cc = CC };
++	cfg.ctrl[2] = (t3_chan_t){ .lcn = 8, .rx_hz = RX(8), .tx_hz = RX(8) + 5000000u, .cc = CC };
++	cfg.plan.table = cfg.ctrl;
++	cfg.plan.ntable = 3;
++	cfg.tg[0] = (t3_tg_t){ 42, T3_TG_TALK | T3_TG_LISTEN };
++	cfg.ntg = 1;
++	uint8_t idle[12] = {0xbe,0x10,0xc1};
++	uint8_t moved[12] = {0xbe,0x10,0xc4};
++	uint8_t group[12] = {0xbe,0x10,0xc3,0x50,9,42,0};
++	t3_ms_start(&m, &cfg, 0);
++	CHECK(t3_ms_poll(&m, 0, &a) && a.type == T3_ACT_TUNE && a.chan.lcn == 1, "Cap+ hunt");
++	cp_block(&m, 70, idle, CC+1);
++	CHECK(m.state == T3_HUNT, "Cap+ foreign CC");
++	idle[11] ^= 1;
++	t3_ms_rx(&m, 80, 1, T3_DT_CSBK, CC, idle);
++	CHECK(m.state == T3_HUNT, "Cap+ bad CRC");
++	idle[1] = 0;
++	cp_block(&m, 90, idle, CC);
++	CHECK(m.state == T3_HUNT, "Cap+ wrong FID");
++	idle[1] = 0x10;
++	cp_block(&m, 100, idle, CC);
++	CHECK(m.state == T3_CAMPED && m.cap.idle, "Cap+ idle");
++	CHECK(!t3_ms_request(&m, 110, 42, true, false), "Cap+ receive only");
++	cp_block(&m, 120, moved, CC);
++	CHECK(t3_ms_poll(&m, 120, &a) && a.chan.lcn == 2 && !a.payload, "Cap+ rest moved");
++	cp_block(&m, 200, group, CC);
++	CHECK(t3_ms_poll(&m, 200, &a) && a.chan.lcn == 2 && a.slot == 2 && a.payload &&
++	      m.call.dst == 42 && !t3_ms_can_talk(&m), "Cap+ select group on TS2");
++	cp_block(&m, 300, idle, CC);
++	CHECK(m.state == T3_FOLLOW && m.tscc.lcn == 1, "Cap+ new rest does not preempt voice");
++	t3_ms_end_call(&m, 350);
++	CHECK(t3_ms_poll(&m, 350, &a) && a.type == T3_ACT_TUNE && a.chan.lcn == 1 && !a.payload, "Cap+ return");
++	uint8_t first[12] = {0xbe,0x10,0x81,0xfc,1,2,3,4,5,6};
++	uint8_t last[12] = {0xbe,0x10,0x41,1,42};
++	cp_block(&m, 450, last, CC);
++	CHECK(m.state == T3_CAMPED && !m.cap.idle, "Cap+ orphan");
++	cp_block(&m, 460, first, CC);
++	cp_block(&m, 1100, last, CC);
++	CHECK(m.state == T3_CAMPED, "Cap+ stale fragment");
++	cp_block(&m, 1110, first, CC);
++	cp_block(&m, 1200, last, CC);
++	CHECK(t3_ms_poll(&m, 1200, &a) && a.slot == 2 && a.chan.lcn == 8 && m.call.dst == 42, "Cap+ LSN16");
++	t3_ms_end_call(&m, 1300);
++	(void)t3_ms_poll(&m, 1300, &a);
++	cfg.opts = T3_OPT_CAPPLUS | T3_OPT_CAPPLUS_TX;
++	idle[3] = 0x80; idle[4] = 99;
++	cp_block(&m, 1400, idle, CC);
++	CHECK(!t3_ms_request(&m, 1410, 42, true, false), "Cap+ busy rest");
++	idle[3] = idle[4] = 0;
++	cp_block(&m, 1420, idle, CC);
++	CHECK(!t3_ms_request(&m, 1430, 42, false, false), "Cap+ no private");
++	CHECK(!t3_ms_request(&m, 1430, 41, true, false), "Cap+ not a talk target");
++	CHECK(!t3_ms_request(&m, 4700, 42, true, false), "Cap+ stale idle");
++	t3_ms_slot(&m, 4701, 1, true, true);
++	CHECK(!m.cap.idle, "Cap+ busy AT clears the permission");
++	cp_block(&m, 4710, idle, CC);
++#if CONFIG_DMR_TRUNK_TX
++	CHECK(t3_ms_request(&m, 4720, 42, true, false), "Cap+ group PTT");
++	CHECK(t3_ms_poll(&m, 4720, &a) && a.type == T3_ACT_TUNE && a.slot == 1 &&
++	      a.chan.tx_hz == cfg.ctrl[0].tx_hz && t3_ms_can_talk(&m), "Cap+ mapped uplink");
++	t3_ms_end_call(&m, 4900);
++	CHECK(t3_ms_poll(&m, 4900, &a) && a.type == T3_ACT_TUNE && !a.payload, "Cap+ no Tier III disconnect");
++#else
++	CHECK(!t3_ms_request(&m, 4720, 42, true, false), "Cap+ TX disabled build");
++#endif
++}
++
+ int main(void)
+ {
++	test_capacity_plus();
+ 	test_hunt();
+ 	test_settle_crc_cc();
