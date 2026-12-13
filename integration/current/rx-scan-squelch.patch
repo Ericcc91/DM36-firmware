@@ -1,0 +1,439 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -148,4 +148,5 @@
+ static uint16_t last_rssi_raw, last_noise_raw;
+ static bool ext_pll_locked;
++static uint8_t ext_misses;
+ static bool pcm_on;		// a beep or DMR voice plays through the codec
+ static bool rx_audio;		// the squelch is open (the radio's audio hook)
+@@ -599,4 +600,5 @@
+ 	// Extended UHF has no factory alignment. If the first tune misses lock, make a new RX transition.
+ 	if (hz > 480000000u) {
++		ext_misses = 0;
+ 		ext_pll_locked = fd6818_pll_locked(&fd, RF_LOCK_MS);
+ 		if (!ext_pll_locked) {
+@@ -875,7 +877,12 @@
+ 			ext_pll_locked = fd6818_pll_locked(&fd, FD6818_LOCK_READS);
+ 		if (!ext_pll_locked) {
++			// A fixed channel may stay unlocked indefinitely after the initial retry.
++			// Report this sample as invalid even if the next RX transition succeeds.
++			if (!dmr_keyed && !rf_unlocked && rx_hz >= 600000000u && rx_hz <= 900000000u)
++				fd6818_retry_rx(&fd, synth_hz(rx_hz), &ext_misses);
+ 			*st = (radio_status_t){ .rssi_dbm = -140, .noise = UINT8_MAX, .rx_unlocked = true };
+ 			return;
+ 		}
++		ext_misses = 0;
+ 	}
+ 	st->rssi_dbm = fd6818_rssi_dbm(r67);
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -222,6 +222,8 @@
+ // in a row, 1 ms apart)
+ #define FD6818_LOCK_READS	3u
+ bool fd6818_pll_locked(fd6818_t *dev, uint32_t timeout_ms);
++// Call only on failed lock polls. Reset the counter on lock or tuning another channel.
++void fd6818_retry_rx(fd6818_t *dev, uint32_t hz, uint8_t *misses);
+ // Which of n set-ups (variants) the RF section takes: each attached in turn, tuned to hz in RX, the first whose
+ // synthesizer locks within timeout_ms. A later one can also lock a section an earlier one is right for, so when one
+ // after the first locks, the earlier ones are tried again with FD6818_DETECT_RETRY times the wait. Returns the index,
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -241,6 +241,18 @@
+ 	fd6818_write(dev, FD6818_REG_FREQ_LO, (uint16_t)(f & 0xFFFFu));
+ 	fd6818_write(dev, FD6818_REG_FREQ_HI, (uint16_t)(f >> 16));
+ 	dev->freq_10hz = f;
++}
++
++void fd6818_retry_rx(fd6818_t *dev, uint32_t hz, uint8_t *misses)
++{
++	// One retry per continuous outage. Never change frequency or enter RX from
++	// another state. The caller rechecks PLL lock on the next status poll.
++	if (*misses >= 4 || !fd6818_receiving_at(dev, hz) || fd6818_am_on(dev))
++		return;
++	if (++*misses == 4) {
++		fd6818_set_freq(dev, hz);
++		fd6818_set_state(dev, FD6818_STATE_RX);
++	}
+ }
+ 
+ bool fd6818_pll_locked(fd6818_t *dev, uint32_t timeout_ms)
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -780,4 +780,37 @@
+ 		CHECK(chip.protocol_errors == 0);
+ 	}
++}
++
++static void test_retry_rx(void)
++{
++	fd6818_t dev;
++	reset_chip();
++	fd6818_attach_variant(&dev, bus(), &fd6818_variant_b_dmr_b2f8);
++	fd6818_init(&dev);
++	fd6818_set_mode(&dev, FD6818_MODE_DMR);
++	uint8_t misses = 0;
++	uint32_t hz = 850100000u;
++	fd6818_set_freq(&dev, hz);
++	int n = chip.n;
++	fd6818_retry_rx(&dev, hz, &misses);
++	CHECK(n == chip.n && misses == 0);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	n = chip.n;
++	fd6818_retry_rx(&dev, 769606250u, &misses);
++	CHECK(n == chip.n && misses == 0);
++	for (int i = 0; i < 3; i++)
++		fd6818_retry_rx(&dev, hz, &misses);
++	CHECK(n == chip.n && misses == 3);
++	fd6818_retry_rx(&dev, hz, &misses);
++	CHECK(n < chip.n && fd6818_receiving_at(&dev, hz));
++	n = chip.n;
++	for (int i = 0; i < 300; i++)
++		fd6818_retry_rx(&dev, hz, &misses);
++	CHECK(n == chip.n && misses == 4 && chip.protocol_errors == 0);
++	fd6818_set_state(&dev, FD6818_STATE_TX);
++	misses = 3;
++	n = chip.n;
++	fd6818_retry_rx(&dev, hz, &misses);
++	CHECK(n == chip.n && dev.state == FD6818_STATE_TX);
+ }
+ 
+@@ -993,4 +1026,5 @@
+ 	test_fm_tx();
+ 	test_setup_b();
++	test_retry_rx();
+ 	test_detect();
+ 	test_burst_split();
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5741,6 +5741,36 @@
+ }
+ #endif
+ 
++#if CONFIG_P25
++// The first status poll may change gain. Take two more readings on the same
++// channel before deciding, and only let consecutive RF evidence start a probe.
++// Decoded sync and calls still go directly to scan_poll, independently of RSSI.
++static bool high_p25_carrier(scan_t *sc, const radio_status_t *st, uint32_t now_ms,
++			     uint8_t sq, bool carrier)
++{
++	if (now_ms - sc->tuned_ms < sc->cfg.settle_ms)
++		return false;
++	if (sc->phase == SCAN_PH_LISTEN && sc->quiet_samples == 0) {
++		sc->quiet_samples = 1;
++		return false;
++	}
++	if (st->rx_unlocked || st->rssi_dbm <= -160 || st->rssi_dbm >= 0) {
++		sc->quiet_samples = 2;
++		return false;
++	}
++	scan_level(sc, now_ms, st->rssi_dbm);
++	// Digital noise can read high even on a call. At normal or looser SQL,
++	// allow a sustained rise above the local floor below the fixed RSSI gate.
++	int16_t floor;
++	if (sq <= RADIO_SQUELCH_DEFAULT && scan_floor(sc, &floor) &&
++	    st->rssi_dbm > floor + RADIO_DMR_SQL_L1_FLOOR_DB)
++		carrier = true;
++	bool confirmed = carrier && (sc->phase != SCAN_PH_LISTEN || sc->quiet_samples < 0);
++	sc->quiet_samples = carrier ? -1 : 2;
++	return confirmed;
++}
++#endif
++
+ // Every poll while scanning: pause on the monitor, what the receiver hears, move on
+ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
+ {
+@@ -5772,6 +5802,13 @@
+ 	bool dmr = sm->view.ch.mode == RADIO_MODE_DMR;
+ 	bool air = air_mode(sm->view.ch.mode);
+ 	bool carrier = scan_carrier_heard(sm, st, now_ms);
++#if CONFIG_P25
++	bool high_p25 = sc->kind == SCAN_ZONE && sm->view.ch.mode == RADIO_MODE_P25 &&
++			sm->view.ch.kind != CODEPLUG_KIND_P25_TRUNK &&
++			sm->view.ch.rx_hz >= 600000000u && sm->view.ch.rx_hz <= 900000000u;
++	bool settling = high_p25 && sc->phase == SCAN_PH_LISTEN &&
++			(sc->quiet_samples == 0 || sc->quiet_samples == 1);
++#endif
+ 	bool active, sync = false, rejected = false;
+ #if CONFIG_BCAST_FM
+ 	if (sm->view.bcast && sc->kind == SCAN_VFO) {
+@@ -5807,7 +5844,12 @@
+ 		// squelch isn't decided yet (a late entry before its talk group or group is read). Active: a call that
+ 		// plays. A call decided against (another talk group, encrypted) holds nothing
+ 		uint8_t h = air_heard(sm);
+-		scan_level(sc, now_ms, st->rssi_dbm);
++#if CONFIG_P25
++		if (high_p25)
++			carrier = high_p25_carrier(sc, st, now_ms, sm->view.squelch, carrier);
++		else
++#endif
++			scan_level(sc, now_ms, st->rssi_dbm);
+ 		active = h == AIR_HEARD_PLAYED;
+ 		sync = h == AIR_HEARD_PENDING;
+ 		if (h == AIR_HEARD_OTHER) {
+@@ -5824,6 +5866,16 @@
+ 		if (rejected)
+ 			sc->heard = false;
+ 		uint16_t dwell = sc->kind == SCAN_ZONE ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
++#if CONFIG_P25
++		// A long retune can consume a poll. Count readings as well as elapsed time.
++		// An active or synchronized call never waits on the meter.
++		if (settling && !active && !sync && !sc->synced && !rejected) {
++			scan_publish(sm);
++			return;
++		}
++		if (high_p25 && dwell < sc->cfg.settle_ms + 2 * RADIO_POLL_MS)
++			dwell = sc->cfg.settle_ms + 2 * RADIO_POLL_MS;
++#endif
+ 		if (dmr && dwell < RADIO_SCAN_DMR_FALLBACK_MS) {
+ 			uint32_t age = now_ms - sc->tuned_ms;
+ 			if (sc->quiet_samples == 1 && age >= RADIO_POLL_MS && age < RADIO_SCAN_DMR_DWELL_MS && !carrier) {
+@@ -12499,11 +12551,15 @@
+ 	}
+ 
+ 	// Open on carrier (noise below the level's threshold) and the RX tone, both; the monitor overrides (outputs())
+-	follow_tone(sm, st.tone_ok, st.dcs_turnoff);
+-	uint8_t sq = sm->view.squelch;
++	// SQ0 is open on plain FM. With receive PL/DCS, qualify the match on a real
++	// carrier at the loosest noise threshold. Monitor still overrides the gate.
++	bool tone_only = sm->view.squelch == 0 && tone_needed(sm);
++	uint8_t sq = tone_only ? 1 : sm->view.squelch;
+ 	uint8_t threshold = radio_sm_squelch_open_below(sq);
+ 	unsigned open_below = threshold + fm_squelch_open_margin(sm, sq);
+ 	unsigned close_below = threshold + RADIO_SQL_HYST_DB;
++	bool qualify = !tone_only || st.noise < (sm->view.state == RS_RX ? close_below : open_below);
++	follow_tone(sm, st.tone_ok && qualify, st.dcs_turnoff);
+ 	bool listening = bcast_listening(sm);
+ 	bool opens = (listening || (sm->view.tone_ok && (sq == 0 || st.noise < open_below))) && !dual_peeking(sm) &&
+ 		     !parked(&sm->view.ch) && !sm->view.am_unavailable;
+@@ -12543,6 +12599,8 @@
+ 			end_reception(sm, now_ms);
+ 		}
+ 		changed(sm);
++		if (tone_only)
++			reset_tone(sm);	// no stale match across a fast noise close
+ 		// The channel is free again: the idle tone (a scan landing or a broadcast listen has none)
+ 		// (not within a second of our own transmission: the end tone just played and the squelch tail is not a call)
+ 		if (was_rx && !listening && sm->view.ch.mode == RADIO_MODE_FM && now_ms - sm->tx_end_ms > 1000u &&
+diff --git a/core/radio/scan.h b/core/radio/scan.h
+--- a/core/radio/scan.h
++++ b/core/radio/scan.h
+@@ -49,7 +49,7 @@
+ 	bool heard;
+ 	bool synced;		// this stop: sync heard
+ 	uint8_t early_sample_ms, middle_sample_ms; // measured ages during a fast DMR stop
+-	int8_t quiet_samples;	// fast DMR listen: early busy (-1), unread (0), early quiet (1), settled quiet too (2)
++	int8_t quiet_samples;	// high P25: fresh (0), primed (1), quiet (2), carrier (-1). Fast DMR listen: early busy (-1), unread (0), early quiet (1), settled quiet too (2)
+ 	scan_cfg_t cfg;
+ 	// Where the scan started (CANCEL goes back there; priority revisits it). Dual watch keeps its two channels
+ 	// in the radio core, which alternates between them on SCAN_ACT_NEXT
+diff --git a/core/ui/ui.c b/core/ui/ui.c
+--- a/core/ui/ui.c
++++ b/core/ui/ui.c
+@@ -19,6 +19,7 @@
+ #include "ui_svc.h"
+ #include "input/input.h"
+ #include "radio/radio.h"
++#include "radio/scan.h"
+ #include "config.h"
+ 
+ #ifndef RFOUNDRY_RELEASE
+@@ -145,7 +146,14 @@
+ 	radio_active_ms = hal_millis();
+ 	for (;;) {
+ 		uint32_t now = hal_millis();
+-		uint32_t wait = gfx_pass_wait_ms(dirty, gfx_held(now), now - last_draw, FRAME_MIN_MS, 100);
++		// Sampling a rapid zone scan at the idle cadence can keep showing the same
++		// subset of channels. Check for new views between frames while sweeping.
++		uint32_t idle = 100;
++#if CONFIG_SCAN && CONFIG_P25
++		if (view.scan == SCAN_ZONE && view.ch.mode == RADIO_MODE_P25 && view.scan_phase == SCAN_PH_LISTEN)
++			idle = FRAME_MIN_MS / 2;
++#endif
++		uint32_t wait = gfx_pass_wait_ms(dirty, gfx_held(now), now - last_draw, FRAME_MIN_MS, idle);
+ 		if (now - rested >= BUSY_MAX_MS) {
+ 			vTaskDelay(1);
+ 			rested = hal_millis();
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2249,8 +2249,11 @@
+ 		sb_str(&b, TR(CHIP_NO_TONE, "No tone"));
+ 	} else {
+ 		if (v->ch.tx_tone.type != TONE_NONE) {
+-			if (v->ch.tx_tone.type == TONE_CTCSS)
++			if (v->ch.tx_tone.type == TONE_CTCSS) {
+ 				sb_chr(&b, 'T');
++				if (v->ch.rx_tone.type == TONE_CTCSS && v->ch.rx_tone.value == v->ch.tx_tone.value)
++					sb_chr(&b, 'R');
++			}
+ 			sb_tone(&b, &v->ch.tx_tone);
+ 		}
+ 		bool differ = v->ch.rx_tone.type != v->ch.tx_tone.type || v->ch.rx_tone.value != v->ch.tx_tone.value;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1770,14 +1770,33 @@
+ 	req(RREQ_MONITOR, 0);
+ 	CHECK(!hw.audio);
+ 
+-	// Squelch level 0 with an RX tone: the tone alone decides
++	// SQ0 with RX DCS or PL must reject an idle detector even if the match bit sticks.
+ 	req(RREQ_SQUELCH, -9);
+-	rx_signal(200, false);
+-	poll_for(200);
+-	CHECK(sm.view.state == RS_IDLE);
+-	rx_signal(200, true);
+-	poll_for(RADIO_POLL_MS * RADIO_TONE_ON_POLLS);
+-	CHECK(sm.view.state == RS_RX);
++	for (int pl = 0; pl < 2; pl++) {
++		if (pl)
++			req(RREQ_TONE, radio_tone_arg(RADIO_TONE_RX, ((subtone_t){ TONE_CTCSS, 1413 })));
++		CHECK(sm.view.squelch == 0);
++		rx_signal(200, false);
++		poll_for(200);
++		rx_signal(200, true);
++		poll_for(500);
++		CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
++		req(RREQ_MONITOR, 1);
++		CHECK(hw.audio);
++		req(RREQ_MONITOR, 0);
++		CHECK(!hw.audio);
++		rx_signal(thr - 20, false);
++		poll_for(200);
++		CHECK(sm.view.state == RS_IDLE && !hw.audio);
++		rx_signal(thr - 20, true);
++		poll_for(RADIO_POLL_MS);
++		CHECK(sm.view.state == RS_IDLE);
++		poll_for(RADIO_POLL_MS * (RADIO_TONE_ON_POLLS - 1));
++		CHECK(sm.view.state == RS_RX && hw.audio);
++		rx_signal(200, true);
++		poll_for(RADIO_POLL_MS * RADIO_SQL_CLOSE_POLLS);
++		CHECK(sm.view.state == RS_IDLE && !hw.audio);
++	}
+ 	req(RREQ_CLEAR_TEMP, 0);
+ 
+ 	// CTCSS release uses the same early mute as DCS, without waiting for the carrier to disappear.
+@@ -1792,9 +1811,14 @@
+ 	CHECK(sm.view.state == RS_IDLE && !hw.audio && !sm.view.tone_ok);
+ 	req(RREQ_CLEAR_TEMP, 0);
+ 
+-	// A channel without an RX tone ignores the board's tone flag
++	// A channel without an RX tone ignores the board's tone flag, even with a TX-only PL.
+ 	req(RREQ_CH_STEP, 1);
+ 	CHECK(sm.view.channel_number == 7 && sm.view.tone_ok);
++	req(RREQ_SQUELCH, -9);
++	rx_signal(200, false);
++	poll_for(200);
++	CHECK(sm.view.state == RS_RX && hw.audio);
++	req(RREQ_CLEAR_TEMP, 0);
+ 	rx_signal(thr - 20, false);
+ 	poll_for(RADIO_POLL_MS);
+ 	CHECK(sm.view.state == RS_RX);
+@@ -7873,6 +7897,94 @@
+ }
+ 
+ #if CONFIG_SCAN
++// Six stored RX-only P25 channels. One spur on each of two stops must not turn the sweep into
++// repeated long probes. A real, weak signal can appear only after the first gain adjustment.
++static void test_p25_extended_scan(void)
++{
++	static const uint32_t hz[] = { 769606250, 770100000, 772231250, 771100000, 850100000, 772956250 };
++	setup_codeplug_p25();
++	zones[0].count = 6;
++	for (int i = 0; i < 6; i++) {
++		zones[0].channels[i] = i + 1;
++		add(i + 1, "P25 high", hz[i], RADIO_MODE_DMR, true, 2);
++		chans[i + 1].kind = CODEPLUG_KIND_P25;
++		chans[i + 1].system = 0xFF;
++		stored_p25[i + 1] = (p25_conv_cfg_t){ .conv = { 0x403, 0x403, P25_SQUELCH_NORMAL },
++			.unit_id = 1234567, .target = 201 };
++	}
++	board_rx_ext_set(true);
++	start();
++	p25_defaults();
++	req(RREQ_ZONE_POS, 0);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.scan == SCAN_ZONE && sm.view.squelch == RADIO_SQUELCH_DEFAULT);
++	int first = sm.view.zone_pos;
++	for (int i = 0; i < 12; i++) {
++		int p = (first + i) % 6;
++		CHECK(sm.view.zone_pos == p && hw.rx_hz == hz[p] && radio_p25_running());
++		rx_signal(120, false);
++		run(RADIO_POLL_MS);
++		CHECK(sm.view.zone_pos == p);
++		if (p == 2 || p == 5)
++			rx_signal(20, false);
++		run(RADIO_POLL_MS);
++		CHECK(sm.view.zone_pos == p);
++		rx_signal(120, false);
++		run(RADIO_POLL_MS);
++		CHECK(sm.view.scan == SCAN_ZONE && sm.view.zone_pos == (p + 1) % 6);
++	}
++	CHECK(sm.view.scan_probes == 0);
++	// Missing a timer slot on retune must not count as one of the samples.
++	int before = sm.view.zone_pos;
++	now += RADIO_POLL_MS;
++	run(2 * RADIO_POLL_MS);
++	CHECK(sm.view.zone_pos == before);
++	run(RADIO_POLL_MS);
++	CHECK(sm.view.zone_pos != before);
++	// Neither an unlocked synthesizer nor an unavailable meter supplies a floor or a carrier.
++	hw.st.rx_unlocked = true;
++	hw.st.rssi_dbm = -140;
++	run(3 * RADIO_POLL_MS);
++	hw.st.rx_unlocked = false;
++	hw.st.rssi_dbm = 0;
++	run(3 * RADIO_POLL_MS);
++	int16_t floor;
++	CHECK(scan_floor(&sm.scan, &floor) && floor == -125 && sm.view.scan_probes == 0);
++	for (int i = 0; i < 6 && hw.rx_hz != hz[4]; i++) {
++		rx_signal(120, false);
++		run(3 * RADIO_POLL_MS);
++	}
++	CHECK(hw.rx_hz == hz[4]);
++	rx_signal(120, false);
++	run(RADIO_POLL_MS);
++	hw.st.rssi_dbm = -116;
++	run(2 * RADIO_POLL_MS);
++	CHECK(hw.rx_hz == hz[4] && sm.view.scan_phase == SCAN_PH_PROBE);
++	run(RADIO_SCAN_AIR_PROBE_MS);
++	CHECK(hw.rx_hz != hz[4] && sm.view.scan == SCAN_ZONE);
++	rx_signal(120, false);
++	sm.set.zone_scan_dwell_ms = 150;
++	int pos = sm.view.zone_pos;
++	run(125);
++	CHECK(sm.view.zone_pos == pos);
++	run(25);
++	CHECK(sm.view.zone_pos != pos);
++	far_hz = hz[2];
++	far_begin(0x403, 1001, false, 201);
++	CHECK(p25_engine_tx_prepare(&far_eng) && p25_engine_tx_go(&far_eng));
++	far_tx = true;
++	uint16_t visits;
++	CHECK(scan_holds_on(3, 4000, &visits) && hw.rx_hz == hz[2]);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	p25_engine_tx_stop(&far_eng);
++	run(600);
++	req(RREQ_SCAN, RSCAN_STOP);
++	far_stop();
++	far_hz = 0;
++	board_rx_ext_set(false);
++	p25_defaults();
++}
++
+ // A zone scan over a stored P25 channel (docs/spec/p25.md 7.1): it stops there, starts the engine, holds on a call
+ // that plays and moves on from one that doesn't; a board that can't receive P25 and a trunked channel are left out
+ static void test_p25_scan(void)
+@@ -8997,6 +9109,7 @@
+ 	test_p25_quick_stored();
+ #if CONFIG_SCAN
+ 	test_p25_scan();
++	test_p25_extended_scan();
+ #if CONFIG_DUAL_WATCH
+ 	test_p25_dual();
+ #endif
