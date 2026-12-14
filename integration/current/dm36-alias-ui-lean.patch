@@ -1,0 +1,135 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index db83725..242115f 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4819,6 +4819,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Retardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Formato de alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_PRIVACY_KEY_TYPE"
+ msgid "Key type"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 4d96957..6e95d62 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4819,6 +4819,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Délai VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Format alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_PRIVACY_KEY_TYPE"
+ msgid "Key type"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 47b6d0a..c8552e2 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4819,6 +4819,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Ritardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Formato alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_PRIVACY_KEY_TYPE"
+ msgid "Key type"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index ebd8575..82ced51 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4821,6 +4821,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "VOX 延时"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "DMR 别名格式"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_PRIVACY_KEY_TYPE"
+ msgid "Key type"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index c85de17..6a50f73 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8916,6 +8916,11 @@ static const set_item_t s_display[] = {
+ 	// can't read the English
+ 	ACTION(TRN(SET_LABEL_LANGUAGE, "Language"), "idioma langue sprache lingua taal jezyk", SA_LANGUAGE),
+ };
++#if CONFIG_DMR_TALKER_ALIAS
++static const int16_t v_ta[] = { 0, 1, 2, 3 };
++static const tr_id_t n_ta[] = { TRX(TA_ASCII, "ASCII 7-bit"), TRX(TA_ISO8, "ISO 8-bit"),
++	TRX(TA_UTF8, "UTF-8"), TRX(TA_UTF16, "UTF-16BE") };
++#endif
+ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_REPLY_WINDOW, "Reply window"), NULL, UI_SET_REPLY_S, 0, 30, 1, " s"),
+ 	LIST(TRN(SET_LABEL_TX_TIMEOUT, "TX timeout"), "TOT", UI_SET_TOT_S, v_tot, n_tot),
+@@ -8954,6 +8959,9 @@ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_VOX_LEVEL, "VOX sensitivity"), "voice activation", UI_SET_VOX_LEVEL, 1, 10, 1, NULL),
+ 	NUMBER(TRN(SET_LABEL_VOX_TAIL, "VOX delay"), "voice hang time", UI_SET_VOX_TAIL_MS, 0, 5000, 100, " ms"),
+ #endif
++#if CONFIG_DMR_TALKER_ALIAS
++	LIST(TRN(SET_LABEL_TA_FORMAT, "DMR alias format"), "talker alias unicode", UI_SET_ALIAS_FORMAT, v_ta, n_ta),
++#endif
+ };
+ static const set_item_t s_privacy[] = {
+ 	LIST(TRN(SET_LABEL_PRIVACY_KEY_TYPE, "Key type"), "privacy encryption", UI_SET_PRIVACY_TYPE, v_ptype, n_ptype),
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 067dbd6..5741249 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -506,6 +506,7 @@ typedef enum {
+ 	UI_SET_P25_TX_OFFSET,
+ 	UI_SET_HOST_PORT,	// session-only Cable / Bluetooth transport; always Cable after restart
+ 	UI_SET_POS_YSF_CALLS,
++	UI_SET_ALIAS_FORMAT,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 0ab0f40..bc21dd9 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -256,6 +256,11 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_MIC_GAIN:
+ 		settings_read(&st);
+ 		return st.mic_gain <= 10 ? st.mic_gain : 5;
++#if CONFIG_DMR_TALKER_ALIAS
++	case UI_SET_ALIAS_FORMAT:
++		settings_read(&st);
++		return settings_ta_format(&st);
++#endif
+ #if CONFIG_DIGITAL_RX_TRIM
+ 	case UI_SET_DIGITAL_RX_TRIM:
+ 		settings_read(&st);
+@@ -678,6 +683,16 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		st->ref_trim_ppb = ref_trim_clamp(value);
+ 		settings_end(hal_millis());
+ 		return true;
++#if CONFIG_DMR_TALKER_ALIAS
++	case UI_SET_ALIAS_FORMAT:
++		if (value < 0 || value > 3)
++			return false;
++		st = settings_begin();
++		st->sound_flags = (uint8_t)((st->sound_flags & ~SETTINGS_TA_FORMAT_MASK) | ((value ^ 1) << 1));
++		settings_end(hal_millis());
++		radio_req_reload();
++		return true;
++#endif
+ 	case UI_SET_MIC_GAIN:
+ 	case UI_SET_AUTO_LOCK_S:
+ 	case UI_SET_LONG_PRESS_MS:
