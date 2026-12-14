@@ -253,3 +253,17 @@ diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
  	test_dtmf();
  	test_subtone_tail();
  	test_dtmf_tail();
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -2895,6 +2895,10 @@
+ 	CHECK(sm.view.state == RS_TX && sm.view.dtmf_ready);
+ 	CHECK(debuglink_radio_feature_op(DL_OP_DTMF, (const uint8_t[]){ 'D', 1 }, 2) == DL_ST_OK);
+ 	run(20);
++	// This VFO was copied from a split repeater channel. The debug link
++	// accepts the key immediately but RF must wait for the same lead as the keypad.
++	CHECK(!dtmf_on && !sm.view.dtmf && sm.view.dtmf_sent == 0);
++	run(RADIO_DTMF_LEAD_MS);
+ 	CHECK(dtmf_on == 'D' && sm.view.dtmf == 'D');
+ 	{
+ 		static char buf[2048];
