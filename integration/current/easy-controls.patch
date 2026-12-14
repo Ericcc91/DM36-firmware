@@ -1,0 +1,204 @@
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -181,9 +181,15 @@
+ 	ui_push(scr[e], 0);
+ }
+ 
++static const char *hub_hint(void)
++{
++	return hub_has_last() ? TR(HINT_1_7_OPEN_BACK, "1-7 open  Back") :
++		TR(EASY_MENU_HINT, "0 Easy  8 Scan  9 VFO");
++}
++
+ static const ui_scr_def_t hub_screen = {
+-	.name = "hub", .flags = SF_LIST | SF_NUMBERED | SF_FIELD, .hint = TRN(HINT_1_7_OPEN_BACK, "1-7 open  Back"),
+-	.count = hub_count, .item = hub_item, .select = hub_select,
++	.name = "hub", .flags = SF_LIST | SF_NUMBERED | SF_FIELD | SF_HINT_FN, .hint_fn = hub_hint,
++	.key = ui_hub_key, .count = hub_count, .item = hub_item, .select = hub_select,
+ };
+ 
+ // ======================= Actions on a station or talkgroup =======================
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1128,6 +1128,31 @@
+ 	ui_toast(was ? TR(VFO_TOAST_BACK_TO_CHANNELS, "Back to channels") : "VFO");
+ }
+ 
++bool ui_hub_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS || !ui_has_action(ACT_CONTEXT))
++		return false;	// keep Last caller on few-key boards
++	switch (digit_of(ev)) {
++	case 0:
++		ui_push(SCR_QUICK, 1);
++		return true;
++	case 8:
++		ui_go_home();
++		ui_scan_toggle();
++		return true;
++	case 9:
++		if (ui_st.scanning) {
++			ui_toast(TR(SCAN_MENU_STOP, "Stop scan"));
++			return true;
++		}
++		ui_go_home();
++		vfo_key(false);
++		return true;
++	default:
++		return false;
++	}
++}
++
+ void ui_scan_toggle(void)
+ {
+ #if CONFIG_DUAL_WATCH
+@@ -2008,7 +2033,10 @@
+ 
+ void ui_quick_draw(void)
+ {
+-	ui_draw_quick(view, &ui_st);
++	if (ui_frame()->arg == 1)
++		ui_draw_quick_list(view, &ui_st, true);
++	else
++		ui_draw_quick(view, &ui_st);
+ }
+ 
+ // --- Diagnostics and emergency ---
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -200,2 +200,3 @@
+ // Scan on / off (quick 7, Tools 1, long SK2), with a toast that says what scans: the zone, or the band in the VFO
++bool ui_hub_key(const input_event_t *ev);
+ void ui_scan_toggle(void);
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -320,2 +320,3 @@
+ #endif
++void ui_draw_quick_list(const radio_view_t *v, const ui_state_t *s, bool easy);
+ void ui_draw_quick(const radio_view_t *v, const ui_state_t *s);
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -6296,7 +6296,7 @@
+ 
+ // 128x64: a numbered list with the same numbers (wireframe 128x64). The list and the tiles each have their own
+ // frame, so the list's deep draw doesn't sit on the tiles' (the ui task's stack is tight)
+-static void __attribute__((noinline)) draw_quick_list(const radio_view_t *v, const ui_state_t *s)
++void __attribute__((noinline)) ui_draw_quick_list(const radio_view_t *v, const ui_state_t *s, bool easy)
+ {
+ 	static uint16_t top;
+ 	char hint[32];
+@@ -6304,12 +6304,13 @@
+ 	quick_v = v;
+ 	quick_s = s;
+ 	quick_list_focus = s->quick_focus;
+-	ui_list_t l = { TR(QUICK_TITLE, "Quick"), v->vfo ? "VFO" : v->ch.name, NULL, NULL, UI_QUICK_TILES,
++	ui_list_t l = { easy ? TR(EASY_MENU_TITLE, "Easy") : TR(QUICK_TITLE, "Quick"), v->vfo ? "VFO" : v->ch.name, NULL, NULL, UI_QUICK_TILES,
+ 		quick_list_focus, &top,
+ 			quick_list_item, NULL, split_hint != NULL ? split_hint :
+ #if CONFIG_MONITOR_SCAN || CONFIG_CW
+ 				quick_signal_hint(v, s) ? TR(SIGNAL_TOOLS_HINT, "# Signal tools") :
+ #endif
++				easy && !s->quick_edit ? TR(EASY_USE_HINT, "OK select  0 Settings") :
+ 				TR(QUICK_HINT, "1-9 change  Hold OK save"), false };
+ 	ui_draw_list(v, s, &l);
+ }
+@@ -6406,7 +6407,7 @@
+ 		return;
+ #endif
+ 	if (gfx_width() < 150)
+-		draw_quick_list(v, s);
++		ui_draw_quick_list(v, s, false);
+ 	else
+ 		draw_quick_tiles(v, s);
+ }
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -79,2 +79,10 @@
+ 	{ "menu entry keeps an available first row", "", "ok", "screen=hub focus=Contacts", 1, false },
++	{ "easy controls use the same Quick actions", "", "ok 0", "screen=quick", 2, false },
++	{ "easy controls return to menu", "", "ok 0 back", "screen=hub", 3, false },
++	{ "easy controls open settings", "", "ok 0 0", "screen=settings", 3, false },
++	{ "scan protects VFO shortcut", "ok 8", "ok 9", "screen=hub scanning=1 vfo=0", 2, false },
++	{ "hub opens the VFO", "", "ok 9", "screen=home vfo=1", 2, false },
++	{ "hub returns to channels", "ok 9", "ok 9", "screen=home vfo=0", 2, false },
++	{ "hub starts scanning", "", "ok 8", "screen=home scanning=1", 2, false },
++	{ "hub stops scanning", "ok 8", "ok 8", "screen=home scanning=0", 2, false },
+ 	{ "menu disabled row still explains why", "ok 7 5", "up ok", "focus=Send_position toast=No_GPS_on_this_radio", 2, false },
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -14,2 +14,14 @@
+ 
++msgctxt "EASY_MENU_TITLE"
++msgid "Easy"
++msgstr "Fácil"
++
++msgctxt "EASY_USE_HINT"
++msgid "OK select  0 Settings"
++msgstr "OK elegir  0 Ajustes"
++
++msgctxt "EASY_MENU_HINT"
++msgid "0 Easy  8 Scan  9 VFO"
++msgstr "0 Fácil  8 Scan  9 VFO"
++
+ #: core/satellite/ui.c
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -14,2 +14,14 @@
+ 
++msgctxt "EASY_MENU_TITLE"
++msgid "Easy"
++msgstr "Accès"
++
++msgctxt "EASY_USE_HINT"
++msgid "OK select  0 Settings"
++msgstr "OK choisir  0 Réglages"
++
++msgctxt "EASY_MENU_HINT"
++msgid "0 Easy  8 Scan  9 VFO"
++msgstr "0 Accès  8 Scan  9 VFO"
++
+ #: core/satellite/ui.c
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -14,2 +14,14 @@
+ 
++msgctxt "EASY_MENU_TITLE"
++msgid "Easy"
++msgstr "Menu"
++
++msgctxt "EASY_USE_HINT"
++msgid "OK select  0 Settings"
++msgstr "OK scegli  0 Opzioni"
++
++msgctxt "EASY_MENU_HINT"
++msgid "0 Easy  8 Scan  9 VFO"
++msgstr "0 Menu  8 Scan  9 VFO"
++
+ #: core/satellite/ui.c
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -16,2 +16,14 @@
+ 
++msgctxt "EASY_MENU_TITLE"
++msgid "Easy"
++msgstr "快捷"
++
++msgctxt "EASY_USE_HINT"
++msgid "OK select  0 Settings"
++msgstr "OK 选择  0 设置"
++
++msgctxt "EASY_MENU_HINT"
++msgid "0 Easy  8 Scan  9 VFO"
++msgstr "0 快捷  8 扫描  9 VFO"
++
+ #: core/satellite/ui.c
