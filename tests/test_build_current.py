@@ -44,7 +44,7 @@ class BuildTreeGuards(unittest.TestCase):
 
 
 class StandardReceiveTools(unittest.TestCase):
-    def build_command(self, *arguments):
+    def build_command(self, *arguments, dstar=True):
         with patch('sys.argv', ['build_current.py', '--board', 'dm36', *arguments]), \
                 patch.object(build_current, 'check_monitor_cw'), \
                 patch.object(build_current, 'prepare') as prepare, \
@@ -62,6 +62,8 @@ class StandardReceiveTools(unittest.TestCase):
         if '--p25-phase2' in arguments:
             expected += ('p25-phase2-rx-tracking.patch',)
         expected += ('tier3-group-dialing-and-fm-release.patch', 'fd6818-dcs-turnoff.patch', 'dcs-qualified-release.patch', 'p25-adp.patch', 'capacity-plus.patch', 'rx-scan-squelch.patch', 'air-grid-dtmf.patch', 'easy-controls.patch')
+        expected += ('my-radio-digital-identity.patch',
+                     'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch')
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')
@@ -73,12 +75,17 @@ class StandardReceiveTools(unittest.TestCase):
     def test_every_standard_preset_has_frequency_scan_and_morse(self):
         for variant in build_current.RELEASE_VARIANTS:
             with self.subTest(variant=variant):
-                command, prepare = self.build_command('--variant', variant)
+                command, prepare = self.build_command('--variant', variant, dstar=variant == 'full')
                 self.assertIn('RFOUNDRY_PRESET=' + variant, command)
                 self.assertIn('CONFIG_MONITOR_SCAN=y', command)
                 self.assertIn('CONFIG_CW=y', command)
                 self.assertIn('CONFIG_SATELLITE_TLE=n', command)
                 self.assertEqual(prepare[1], variant == 'full')
+
+    def test_my_radio_menu_with_dstar_disabled(self):
+        command, prepare = self.build_command('--no-dstar', dstar=False)
+        self.assertIn('CONFIG_DSTAR=n', command)
+        self.assertFalse(prepare[1])
 
     def test_phase2_keeps_the_simulcast_filter_and_omits_m17_buffers(self):
         command, _ = self.build_command('--p25-phase2')
