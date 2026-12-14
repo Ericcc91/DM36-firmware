@@ -276,7 +276,7 @@ diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
-@@ -1907,11 +1967,37 @@ void ui_svc_name_get(uint8_t which, char out[17])
+@@ -1907,11 +1966,41 @@ void ui_svc_name_get(uint8_t which, char out[17])
  #if CONFIG_DSTAR
  	else if (which == UI_NAME_DSTAR_SUFFIX)
  		dstar_suffix_read(out);
@@ -301,20 +301,24 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 +static bool ysf_name_write(uint8_t which, const char *name)
 +{
 +	uint8_t bytes[YSF_CP_IDENTITY_LEN];
++	// Keep a CPS write from changing the neighboring callsigns between the read and write.
++	storage_lock();
 +	int len = codeplug_mode_settings(CODEPLUG_KIND_YSF, bytes, sizeof bytes);
 +	// A short legacy record only defines whole callsigns. Start its missing fields blank.
 +	for (int i = 0; i < (int)sizeof bytes; i += YSF_CALLSIGN_LEN)
 +		if (len < i + (int)YSF_CALLSIGN_LEN)
 +			memset(bytes + i, ' ', YSF_CALLSIGN_LEN);
 +	ysf_callsign_pack(name, bytes + (which - UI_NAME_YSF_CALL) * YSF_CALLSIGN_LEN);
-+	return mode_identity_write(CODEPLUG_KIND_YSF, bytes, sizeof bytes);
++	bool ok = mode_identity_write(CODEPLUG_KIND_YSF, bytes, sizeof bytes);
++	storage_unlock();
++	return ok;
 +}
 +#endif
 +
  // The boot lines are one record: the line not changed is read again here, so a CPS write since stays
  static void name_job(void *ctx)
  {
-@@ -1927,6 +2013,16 @@ static void name_job(void *ctx)
+@@ -1927,6 +2016,16 @@ static void name_job(void *ctx)
  			n++;
  		ok = n ? codeplug_kv_set(CODEPLUG_KEY_DSTAR_SUFFIX, job.name, n) :
  			codeplug_kv_remove(CODEPLUG_KEY_DSTAR_SUFFIX);

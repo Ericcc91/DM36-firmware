@@ -339,7 +339,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  #if CONFIG_DMR
  	dmr_id_job, save_target_job,
  #endif
-@@ -1166,6 +1193,39 @@ static bool dmr_id_post(uint32_t id)
+@@ -1166,6 +1193,38 @@ static bool dmr_id_post(uint32_t id)
  }
  #endif
  
@@ -348,10 +348,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 +static bool mode_identity_write(uint8_t kind, const uint8_t *bytes, uint16_t len)
 +{
 +	const codeplug_kv_op_t op = { CODEPLUG_KEY_MODE_SET + kind, CODEPLUG_KV_HEAD | len, bytes };
-+	if (!codeplug_kv_write(&op, 1))
-+		return false;
-+	radio_req_reload();
-+	return true;
++	return codeplug_kv_write(&op, 1);
 +}
 +#endif
 +
@@ -362,7 +359,9 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 +	uint8_t bytes[4];
 +	for (unsigned i = 0; i < sizeof bytes; i++)
 +		bytes[i] = (uint8_t)(job.id >> (8u * i));
-+	if (!mode_identity_write(job.channel, bytes, job.channel == CODEPLUG_KIND_NXDN ? 2u : 4u))
++	if (mode_identity_write(job.channel, bytes, job.channel == CODEPLUG_KIND_NXDN ? 2u : 4u))
++		radio_req_reload();
++	else
 +		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
 +}
 +
@@ -379,6 +378,17 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  #if CONFIG_DMR_DATA_CORE
  // The ARS server or the IP gateway (Settings > Connections > Data services), set as every keyed setting is
  // (docs/spec/codeplug-settings.md 5): the key is written when the settings area can be, so a CPS read shows it, and
+@@ -1935,6 +2034,10 @@ static void name_job(void *ctx)
+ 	}
+ 	if (!ok)
+ 		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++#if CONFIG_YSF || CONFIG_M17
++	else if (job.channel >= UI_NAME_YSF_CALL)
++		radio_req_reload();
++#endif
+ }
+ 
+ bool ui_svc_name_set(uint8_t which, const char *text)
 diff --git a/docs/spec/channel-modes.md b/docs/spec/channel-modes.md
 --- a/docs/spec/channel-modes.md
 +++ b/docs/spec/channel-modes.md
