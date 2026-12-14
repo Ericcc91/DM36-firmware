@@ -167,7 +167,7 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  	dmr_id_saved = 0;
  #endif
  #if DATA_IDS
-@@ -5865,12 +5914,14 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
+@@ -5865,12 +5914,16 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
  {
  	sbuf_t b;
  	sb_init(&b, it->value, sizeof it->value);
@@ -182,13 +182,15 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 +		str_copy(it->label, sizeof it->label, tr(my_ids[i].label));
 +		bool editing = dmr_id_editing && ui_frame()->focus == i;
 +		bool pending = dmr_id_saved != 0 && i == my_saved_id_row && my_id_serial(i) == dmr_id_serial;
++		uint8_t kind = my_ids[i].kind;
 +		uint32_t v = editing ? dmr_id_value : pending ? dmr_id_saved :
-+			     (uint32_t)ui_svc_setting_get(my_ids[i].setting);
++			     kind == CODEPLUG_KIND_NONE ? (uint32_t)ui_svc_setting_get(UI_SET_DMR_ID) :
++			     ui_svc_mode_id_get(kind);
 +		if (editing) {
  			if (dmr_id_len > 0)
  				sb_u32(&b, v, 1);
  			sb_chr(&b, '_');		// what is typed so far, as the channel editor: "3101_"
-@@ -5945,26 +6002,27 @@ static void dmr_id_begin(void)
+@@ -5945,26 +6004,30 @@ static void dmr_id_begin(void)
  	dmr_id_value = 0;
  }
  
@@ -201,8 +203,9 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  	}
 -	if (dmr_id_value == 0) {
 -		// 0 would leave the codeplug without one
-+	uint8_t setting = my_ids[row].setting;
-+	if (dmr_id_value == 0 && setting == UI_SET_DMR_ID) {
++	uint8_t kind = my_ids[row].kind;
++	bool dmr = kind == CODEPLUG_KIND_NONE;
++	if (dmr_id_value == 0 && dmr) {
  		ui_toast(TR(MYID_TOAST_IDS_START_AT_1, "IDs start at 1"));
  		return;
  	}
@@ -210,7 +213,9 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 -	uint32_t serial = codeplug_serial();
 -	if (!ui_svc_setting_set(UI_SET_DMR_ID, (int32_t)dmr_id_value)) {
 +	uint32_t serial = my_id_serial(row);
-+	if (!ui_svc_setting_set(setting, (int32_t)dmr_id_value)) {
++	bool posted = dmr ? ui_svc_setting_set(UI_SET_DMR_ID, (int32_t)dmr_id_value) :
++			    ui_svc_mode_id_set(kind, dmr_id_value);
++	if (!posted) {
  		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
  		return;
  	}
@@ -218,11 +223,11 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  	dmr_id_serial = serial;
 -	ui_toast(TR(MYID_TOAST_SAVED, "DMR ID saved"));
 +	my_saved_id_row = (uint8_t)row;
-+	ui_toast(setting == UI_SET_DMR_ID ? TR(MYID_TOAST_SAVED, "DMR ID saved") : TR(TOAST_SAVED, "Saved"));
++	ui_toast(dmr ? TR(MYID_TOAST_SAVED, "DMR ID saved") : TR(TOAST_SAVED, "Saved"));
  }
  #endif
  
-@@ -5987,10 +6045,10 @@ static const ui_scr_def_t splash_preview_screen = {
+@@ -5987,10 +6050,10 @@ static const ui_scr_def_t splash_preview_screen = {
  static void dmr_id_select(uint16_t i, bool hold)
  {
  	(void)hold;
@@ -236,7 +241,7 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  		else
  			dmr_id_begin();
  		return;
-@@ -6020,15 +6086,16 @@ static void dmr_id_select(uint16_t i, bool hold)
+@@ -6020,15 +6091,16 @@ static void dmr_id_select(uint16_t i, bool hold)
  
  static bool dmr_id_key(const input_event_t *ev)
  {
@@ -253,12 +258,12 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 -			// the IDs above are the network's
 -			ui_toast(TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415"));
 +		if (v > my_ids[row].max || dmr_id_len >= 8) {
-+			ui_toast(my_ids[row].setting == UI_SET_DMR_ID ? TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415") :
++			ui_toast(my_ids[row].kind == CODEPLUG_KIND_NONE ? TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415") :
 +				 TR(MYID_TOAST_ID_RANGE, "ID out of range"));
  			return true;
  		}
  		dmr_id_value = v;
-@@ -6067,7 +6134,7 @@ static void dmr_id_enter(void)
+@@ -6067,7 +6139,7 @@ static void dmr_id_enter(void)
  
  static const ui_scr_def_t dmr_id_screen = {
  	.name = "dmr-id", .flags = SF_LIST | SF_FIELD, .prefix = TRN(SET_TITLE_MY_RADIO, "My Radio"),
@@ -278,48 +283,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  #if CONFIG_MONITOR_SCAN
  #include "radio/auto_channels.h"
  #endif
-@@ -176,6 +177,10 @@ ui_bluetooth_state_t ui_svc_bluetooth_state(void)
- }
- #endif
- 
-+#if CONFIG_NXDN || CONFIG_P25
-+static bool mode_id_post(uint8_t kind, uint32_t id);
-+#endif
-+
- int32_t ui_svc_setting_get(uint8_t id)
- {
- 	radio_settings_t rs;
-@@ -429,6 +434,14 @@ int32_t ui_svc_setting_get(uint8_t id)
- #if CONFIG_DMR
- 	case UI_SET_DMR_ID:
- 		return (int32_t)codeplug_dmr_id();
-+#endif
-+#if CONFIG_NXDN
-+	case UI_SET_NXDN_ID:
-+		return nxdn_radio_unit_id();
-+#endif
-+#if CONFIG_P25
-+	case UI_SET_P25_ID:
-+		return (int32_t)p25_radio_unit_id(codeplug_dmr_id());
- #endif
- 	case UI_SET_NOISE_REDUCTION:
- 		settings_read(&st);
-@@ -815,6 +828,14 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
- #if CONFIG_DMR
- 	case UI_SET_DMR_ID:
- 		return dmr_id_post((uint32_t)value);
-+#endif
-+#if CONFIG_NXDN
-+	case UI_SET_NXDN_ID:
-+		return (uint32_t)value <= NXDN_CP_UNIT_MAX && mode_id_post(CODEPLUG_KIND_NXDN, (uint32_t)value);
-+#endif
-+#if CONFIG_P25
-+	case UI_SET_P25_ID:
-+		return (uint32_t)value <= P25_CP_UNIT_MAX && mode_id_post(CODEPLUG_KIND_P25, (uint32_t)value);
- #endif
- 	case UI_SET_NOISE_REDUCTION:	// ui_svc_apply hands them to the vocoder
- 	case UI_SET_MIC_AGC: {
-@@ -1001,6 +1022,9 @@ static union {
+@@ -1001,6 +1002,9 @@ static union {
  static void save_channel_job(void *ctx);
  static void write_channel_job(void *ctx);
  static void name_job(void *ctx);
@@ -329,7 +293,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  #if CONFIG_DMR
  static void dmr_id_job(void *ctx);
  static void save_target_job(void *ctx);
-@@ -1016,6 +1040,9 @@ static void key_write_job(void *ctx);
+@@ -1016,6 +1020,9 @@ static void key_write_job(void *ctx);
  #endif
  static void (*const cp_jobs[])(void *ctx) = {
  	save_channel_job, write_channel_job, name_job,
@@ -339,7 +303,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  #if CONFIG_DMR
  	dmr_id_job, save_target_job,
  #endif
-@@ -1166,6 +1193,38 @@ static bool dmr_id_post(uint32_t id)
+@@ -1166,6 +1173,73 @@ static bool dmr_id_post(uint32_t id)
  }
  #endif
  
@@ -375,10 +339,45 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 +}
 +#endif
 +
++// These reads belong to My Radio. Keeping them out of the general settings getter keeps flash reads off the
++// deeper UI paths that use that getter.
++uint32_t ui_svc_mode_id_get(uint8_t kind)
++{
++	switch (kind) {
++#if CONFIG_NXDN
++	case CODEPLUG_KIND_NXDN:
++		return nxdn_radio_unit_id();
++#endif
++#if CONFIG_P25
++	case CODEPLUG_KIND_P25:
++		return p25_radio_unit_id(codeplug_dmr_id());
++#endif
++	default:
++		return 0;
++	}
++}
++
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id)
++{
++	(void)id;
++	switch (kind) {
++#if CONFIG_NXDN
++	case CODEPLUG_KIND_NXDN:
++		return id <= NXDN_CP_UNIT_MAX && mode_id_post(kind, id);
++#endif
++#if CONFIG_P25
++	case CODEPLUG_KIND_P25:
++		return id <= P25_CP_UNIT_MAX && mode_id_post(kind, id);
++#endif
++	default:
++		return false;
++	}
++}
++
  #if CONFIG_DMR_DATA_CORE
  // The ARS server or the IP gateway (Settings > Connections > Data services), set as every keyed setting is
  // (docs/spec/codeplug-settings.md 5): the key is written when the settings area can be, so a CPS read shows it, and
-@@ -1935,6 +2034,10 @@ static void name_job(void *ctx)
+@@ -1935,6 +2049,10 @@ static void name_job(void *ctx)
  	}
  	if (!ok)
  		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
@@ -389,6 +388,18 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  }
  
  bool ui_svc_name_set(uint8_t which, const char *text)
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -31,6 +31,8 @@ WEAK bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save)
+ }
+ #endif
+ WEAK void ui_svc_boot_text(char line1[17], char line2[17]) { line1[0] = line2[0] = '\0'; }
++WEAK uint32_t ui_svc_mode_id_get(uint8_t kind) { (void)kind; return 0; }
++WEAK bool ui_svc_mode_id_set(uint8_t kind, uint32_t id) { (void)kind; (void)id; return false; }
+ WEAK void ui_svc_name_get(uint8_t which, char out[17]) { (void)which; out[0] = '\0'; }
+ WEAK bool ui_svc_name_set(uint8_t which, const char *text) { (void)which; (void)text; return false; }
+ WEAK uint32_t ui_svc_feat_data(void) { return 0; }
 diff --git a/docs/spec/channel-modes.md b/docs/spec/channel-modes.md
 --- a/docs/spec/channel-modes.md
 +++ b/docs/spec/channel-modes.md
@@ -784,19 +795,7 @@ Y;PQb$`Nc`Q*?-BgK{)_V%`e>iKlxqZApigX
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -793,6 +793,11 @@ int32_t ui_svc_setting_get(uint8_t id)
- 	if (id == UI_SET_DMR_REPLAY)
- 		return view.dmr.replay_enabled;
- #endif
-+	if (id == UI_SET_NXDN_ID || id == UI_SET_P25_ID) {
-+		int32_t value = sim_late[id - UI_SET_RAM_COUNT];
-+		int32_t dmr = ui_svc_ram_get(UI_SET_DMR_ID);
-+		return value != 0 ? value : id == UI_SET_NXDN_ID && (dmr < 1 || dmr > 65519) ? 1 : dmr;
-+	}
- 	return id >= UI_SET_RAM_COUNT && id < UI_SET_COUNT ? sim_late[id - UI_SET_RAM_COUNT] : ui_svc_ram_get(id);
- }
- 
-@@ -1105,6 +1110,7 @@ static bool sim_cp_insert;		// cpwrite: zone 0 starts with channel 40, its other
+@@ -1105,6 +1105,7 @@ static bool sim_cp_insert;		// cpwrite: zone 0 starts with channel 40, its other
  static uint16_t sim_cp_deleted;		// cpdel:N: channel N is in no zone
  static uint8_t sim_zone_size[3];	// zonesize:Z,N: zone Z has its first N channels only (0: all)
  uint32_t codeplug_serial(void) { return sim_cp_serial; }
@@ -804,8 +803,26 @@ diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
  
  bool codeplug_zone(uint16_t index, zone_t *out)
  {
-@@ -2131,13 +2137,17 @@ uint32_t ui_svc_features(void)
+@@ -2129,15 +2130,35 @@ uint32_t ui_svc_features(void)
+ }
+ // My radio's names (ui_svc_name_*): placeholders, as the user's own would be; a save writes at once
  static char sim_names[UI_NAME_COUNT][17];
++static uint32_t sim_nxdn_id, sim_p25_id;
++uint32_t ui_svc_mode_id_get(uint8_t kind)
++{
++	uint32_t dmr = (uint32_t)ui_svc_setting_get(UI_SET_DMR_ID);
++	if (kind == CODEPLUG_KIND_NXDN)
++		return sim_nxdn_id ? sim_nxdn_id : dmr >= 1 && dmr <= 65519 ? dmr : 1;
++	return sim_p25_id ? sim_p25_id : dmr;
++}
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id)
++{
++	if (kind == CODEPLUG_KIND_NXDN)
++		sim_nxdn_id = id;
++	else
++		sim_p25_id = id;
++	return true;
++}
  static void sim_names_reset(void)
  {
 +	memset(sim_names + UI_NAME_YSF_CALL, 0, sizeof sim_names - UI_NAME_YSF_CALL * sizeof sim_names[0]);
@@ -823,12 +840,11 @@ diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
  }
  bool ui_svc_name_set(uint8_t which, const char *text)
  {
-@@ -3070,6 +3080,8 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -3070,6 +3091,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	n_edits = 0;
  	n_ct_edits = 0;
  	sim_names_reset();
-+	sim_late[UI_SET_NXDN_ID - UI_SET_RAM_COUNT] = 0;
-+	sim_late[UI_SET_P25_ID - UI_SET_RAM_COUNT] = 0;
++	sim_nxdn_id = sim_p25_id = 0;
  	sim_cp_serial = 0;
  	sim_cp_insert = false;
  	sim_cp_deleted = 0;

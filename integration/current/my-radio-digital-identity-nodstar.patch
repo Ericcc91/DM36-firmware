@@ -172,16 +172,16 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 +static const struct {
 +	tr_id_t label;
 +	uint32_t max;
-+	uint8_t setting;
++	uint8_t kind;
 +} my_ids[] = {
  #if CONFIG_DMR
-+	[MY_ID] = { TRN(MYID_LABEL_DMR_ID, "DMR ID"), CODEPLUG_DMR_ID_MAX, UI_SET_DMR_ID },
++	[MY_ID] = { TRN(MYID_LABEL_DMR_ID, "DMR ID"), CODEPLUG_DMR_ID_MAX, CODEPLUG_KIND_NONE },
 +#endif
 +#if CONFIG_NXDN
-+	[MY_NXDN_ID] = { TRN(MYID_LABEL_NXDN_ID, "NXDN ID"), NXDN_CP_UNIT_MAX, UI_SET_NXDN_ID },
++	[MY_NXDN_ID] = { TRN(MYID_LABEL_NXDN_ID, "NXDN ID"), NXDN_CP_UNIT_MAX, CODEPLUG_KIND_NXDN },
 +#endif
 +#if CONFIG_P25
-+	[MY_P25_ID] = { TRN(MYID_LABEL_P25_ID, "P25 ID"), P25_CP_UNIT_MAX, UI_SET_P25_ID },
++	[MY_P25_ID] = { TRN(MYID_LABEL_P25_ID, "P25 ID"), P25_CP_UNIT_MAX, CODEPLUG_KIND_P25 },
 +#endif
 +};
  static uint32_t dmr_id_value;
@@ -193,12 +193,12 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 +
 +static uint32_t my_id_serial(uint16_t row)
 +{
-+	return my_ids[row].setting == UI_SET_DMR_ID ? codeplug_serial() : codeplug_kv_serial();
++	return my_ids[row].kind == CODEPLUG_KIND_NONE ? codeplug_serial() : codeplug_kv_serial();
 +}
  #endif
  
  static uint16_t dmr_id_count(void) { return MY_COUNT; }
-@@ -5799,6 +5852,14 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
+@@ -5799,6 +5854,14 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
  		return;
  	}
  	static const tr_id_t labels[] = { [MY_NAME] = TRN(MYID_LABEL_RADIO_NAME, "Radio name"),
@@ -213,7 +213,7 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  		[MY_BOOT1] = TRN(MYID_LABEL_BOOT_1, "Boot 1"), [MY_BOOT2] = TRN(MYID_LABEL_BOOT_2, "Boot 2") };
  	str_copy(it->label, sizeof it->label, tr(labels[i]));
  	char name[CODEPLUG_NAME_LEN + 1];
-@@ -5837,11 +5898,13 @@ static void my_text_kept(void)
+@@ -5837,11 +5900,13 @@ static void my_text_kept(void)
  		ui_toast("Couldn't save: try again");
  		return;
  	}
@@ -228,7 +228,7 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
  static void dmr_id_begin(void)
  {
  	dmr_id_editing = true;
-@@ -5910,7 +5974,16 @@ static void dmr_id_select(uint16_t i, bool hold)
+@@ -5910,7 +5979,16 @@ static void dmr_id_select(uint16_t i, bool hold)
  	ui_svc_name_get(my_names[i], my_text);
  	my_text_row = (uint8_t)i;
  	my_text_serial = codeplug_serial() - 1u;	// shown from the codeplug until it is kept
@@ -249,28 +249,23 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -506,6 +506,7 @@ typedef enum {
- 	UI_SET_P25_TX_OFFSET,
- 	UI_SET_HOST_PORT,	// session-only Cable / Bluetooth transport; always Cable after restart
- 	UI_SET_POS_YSF_CALLS,
-+	UI_SET_NXDN_ID, UI_SET_P25_ID,
- 	UI_SET_COUNT
- } ui_setting_t;
- 
-@@ -587,7 +588,8 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save);
+@@ -587,7 +587,11 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save);
  #endif
  // The codeplug's name fields (Settings > My radio): the radio name (8 characters; APRS takes its first word as the
  // callsign) and the two boot screen lines (16 each). Set is a storage job: false while another one is pending
 -enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2, UI_NAME_COUNT };
 +enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2,
 +	UI_NAME_YSF_CALL, UI_NAME_YSF_DOWN, UI_NAME_YSF_UP, UI_NAME_M17_CALL, UI_NAME_COUNT };
++// Radio-wide digital unit IDs in the codeplug. Setting zero restores the mode's fallback.
++uint32_t ui_svc_mode_id_get(uint8_t kind);
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id);
  void ui_svc_name_get(uint8_t which, char out[17]);
  bool ui_svc_name_set(uint8_t which, const char *text);
  
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
-@@ -1867,10 +1926,40 @@ void ui_svc_name_get(uint8_t which, char out[17])
+@@ -1867,10 +1941,40 @@ void ui_svc_name_get(uint8_t which, char out[17])
  		codeplug_boot_text(out, other);
  	else if (which == UI_NAME_BOOT2)
  		codeplug_boot_text(other, out);
@@ -311,7 +306,7 @@ diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
  // The boot lines are one record: the line not changed is read again here, so a CPS write since stays
  static void name_job(void *ctx)
  {
-@@ -1879,6 +1968,16 @@ static void name_job(void *ctx)
+@@ -1879,6 +1983,16 @@ static void name_job(void *ctx)
  	bool ok;
  	if (job.channel == UI_NAME_RADIO) {
  		ok = codeplug_set_radio_name(job.name);
