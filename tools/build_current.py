@@ -500,6 +500,10 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'rx-scan-squelch.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'air-grid-dtmf.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'easy-controls.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-digital-voice.patch', cwd=tree)
+		# The D-STAR tone menu and its translations exist only in builds with D-STAR.
+		alias_ui = 'dm36-alias-ui-full.patch' if dstar else 'dm36-alias-ui-lean.patch'
+		run('git', 'apply', '--binary', PATCH_DIR / alias_ui, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	identity_patch = 'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch'
 	run('git', 'apply', '--binary', PATCH_DIR / identity_patch, cwd=tree)
