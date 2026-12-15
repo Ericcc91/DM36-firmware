@@ -243,7 +243,7 @@ index b7b50e6f..c80647ea 100644
 @@ -10010,15 +10014,21 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
  static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t now_ms)
  {
- 	static const subtone_t none = { TONE_NONE, 0 };
+ 	// Keep the channel access tone running through Morse marks and gaps.
 -	if (!cw_tool_available(sm) || cw_tool_in_use(sm) || sm->cw_audio_guard || sm->power_off_req ||
 +	uint8_t reason = tx_check(sm);
 +	sm->view.cw.tx_deny = reason;
