@@ -91,7 +91,8 @@ jobs:
           python3 -m unittest discover -s tests -p test_dm36_codec.py
           cd build/dm36/tests/host
           tests="txBandsTest preflashTest receiveControlTest audioRouteTest hrc7000PcmTest fd6818Test cpsFastTest
-            p25Test radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
+            p25Test radioCoreTestP25Nxdn radioCoreTestNxdnScrambler uiFlowTestNxdnScrambler
+            radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
             keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
             radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest
             radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor

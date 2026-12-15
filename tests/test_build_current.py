@@ -67,6 +67,8 @@ class StandardReceiveTools(unittest.TestCase):
                      'dm36-alias-ui-full.patch' if prepare.call_args.args[1] else 'dm36-alias-ui-lean.patch')
         expected += ('my-radio-digital-identity.patch',
                      'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch')
+        expected += ('dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch',
+                     'dm36-nxdn-selector.patch')
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')

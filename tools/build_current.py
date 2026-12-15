@@ -508,6 +508,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	identity_patch = 'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch'
 	run('git', 'apply', '--binary', PATCH_DIR / identity_patch, cwd=tree)
+	if args.board == 'dm36':
+		order = 'dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch'
+		run('git', 'apply', '--binary', PATCH_DIR / order, cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-nxdn-selector.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)

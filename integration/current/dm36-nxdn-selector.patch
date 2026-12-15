@@ -1,0 +1,632 @@
+diff --git a/core/codeplug/codeplug.h b/core/codeplug/codeplug.h
+index c12429c..20ae781 100644
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -61,7 +61,7 @@ typedef struct {
+ 	uint8_t dmr_privacy_key;	// Basic key number or keyring ID; 0 = no key
+ 	uint8_t dmr_privacy;	// CP_DMR_PRIV_*; the VFO still keeps its AES selection separately
+ 	uint8_t vfo_digital;	// VFO_DIG_* below; runtime only on channels
+-	uint8_t vfo_nxdn_key;	// AES-256 KID + 1 (0 = clear)
++	uint8_t vfo_nxdn_key;	// NXDN KID + 1 in bits 0..6. Bit 7 selects Scrambler, even without a key.
+ 	uint16_t vfo_p25_kid;
+ 	// FM signaling ID (open-firmware-cps.md 7.3.3.2): what the channel identifies itself with on air
+ 	uint8_t ani_type;	// CODEPLUG_ANI_*: none, or MDC-1200
+@@ -92,6 +92,29 @@ enum { CP_DMR_PRIV_DEFAULT, CP_DMR_PRIV_AES, CP_DMR_PRIV_BASIC, CP_DMR_PRIV_ENHA
+ #define VFO_DMR_AES128_ID_BASE	256	// RREQ_VFO_AES / Quick settings use 256 + KID for AES-128
+ enum { VFO_VARIANT_DEFAULT, VFO_VARIANT_FIRST, VFO_VARIANT_SECOND, VFO_VARIANT_AM };
+ 
++// NXDN-S uses the same two rates. Keep its key type in the existing per-VFO key byte.
++#define VFO_VARIANT_NXDN_S	0x04u
++#define VFO_NXDN_S_KEY		0x80u
++static inline bool vfo_nxdn_scrambled(const channel_t *ch)
++{
++	return (ch->vfo_nxdn_key & VFO_NXDN_S_KEY) != 0;
++}
++
++static inline int vfo_nxdn_kid(const channel_t *ch)
++{
++	return (int)(ch->vfo_nxdn_key & ~VFO_NXDN_S_KEY) - 1;
++}
++
++static inline void vfo_nxdn_select(channel_t *ch, uint8_t variant)
++{
++	bool scramble = (variant & VFO_VARIANT_NXDN_S) != 0;
++	// A key ID from the other algorithm must never select an unrelated key.
++	if (scramble != vfo_nxdn_scrambled(ch))
++		ch->vfo_nxdn_key = scramble ? VFO_NXDN_S_KEY : 0;
++	ch->vfo_digital = (uint8_t)((ch->vfo_digital & ~VFO_DIG_NXDN_MASK) | (variant & VFO_DIG_NXDN_MASK));
++}
++
++
+ 
+ // channel_t.alias_tx: what the channel sends as talker alias on each timeslot (text = our radio name)
+ #define CODEPLUG_ALIAS_TS1_TEXT	0x01u
+diff --git a/core/nxdn/nxdn_codeplug.h b/core/nxdn/nxdn_codeplug.h
+index bafc8d3..9b7a070 100644
+--- a/core/nxdn/nxdn_codeplug.h
++++ b/core/nxdn/nxdn_codeplug.h
+@@ -46,6 +46,15 @@ typedef struct {
+ 	uint32_t plan_spacing_hz;
+ } nxdn_conv_t;
+ 
++static inline void nxdn_conv_vfo_key(nxdn_conv_t *c, const channel_t *ch)
++{
++	c->scramble = vfo_nxdn_scrambled(ch);
++	c->aes = !c->scramble && ch->vfo_nxdn_key != 0;
++	c->kid = c->aes || c->scramble ? (uint8_t)vfo_nxdn_kid(ch) : 0;
++	if (c->scramble)
++		c->trunk = c->trunk_all = false;
++}
++
+ static inline bool nxdn_cp_kind(uint8_t kind)
+ {
+ 	return kind == CODEPLUG_KIND_NXDN || kind == CODEPLUG_KIND_NXDN_SCRAMBLER;
+diff --git a/core/radio/radio_nxdn.c b/core/radio/radio_nxdn.c
+index f2e9ab0..cdf301a 100644
+--- a/core/radio/radio_nxdn.c
++++ b/core/radio/radio_nxdn.c
+@@ -154,6 +154,8 @@ bool radio_nxdn_take(channel_t *ch)
+ 
+ bool radio_nxdn_receives(const channel_t *ch, uint16_t number)
+ {
++	if (!CONFIG_NXDN_SCRAMBLER && number == 0 && vfo_nxdn_scrambled(ch))
++		return false;
+ 	if (ch->kind == CODEPLUG_KIND_DPMR)
+ 		return (air_session_fit(board.air, &dpmr_rx_mode) & AIR_FIT_RX) != 0;
+ 	uint32_t slow = radio_nxdn_fit(false) & AIR_FIT_RX, fast = radio_nxdn_fit(true) & AIR_FIT_RX;
+@@ -196,7 +198,7 @@ static bool trunk_cfg_vfo(const channel_t *ch, nxdn_trunk_cfg_t *t)
+ 	bool rate = variant != 0 ? variant == VFO_VARIANT_SECOND : set.rate9600;
+ 	uint16_t unit = set.unit_id ? set.unit_id : nxdn_radio_unit_id();
+ 
+-	if (set.trunk == RADIO_NXDN_TRUNK_OFF)
++	if (set.trunk == RADIO_NXDN_TRUNK_OFF || vfo_nxdn_scrambled(ch))
+ 		return false;
+ 	memset(t, 0, sizeof *t);
+ 	t->cc_hz = ch->rx_hz;
+@@ -325,9 +327,15 @@ static void params_channel(const channel_t *ch, uint16_t number, nxdn_engine_cfg
+ 	}
+ 	uint8_t variant = ch->vfo_digital & VFO_DIG_NXDN_MASK;
+ 	c->rate9600 = number == 0 && variant != 0 ? variant == VFO_VARIANT_SECOND : set.rate9600;
++#if CONFIG_NXDN_SCRAMBLER
++	if (number == 0 && vfo_nxdn_scrambled(ch)) {
++		c->scramble_tx = true;
++		c->scramble_kid = (uint8_t)vfo_nxdn_kid(ch);	// UINT8_MAX until a key is selected
++	}
++#endif
+ #if CONFIG_AIR_AES
+-	c->aes_tx = number == 0 && ch->vfo_nxdn_key != 0;
+-	c->aes_kid = ch->vfo_nxdn_key > 0 ? ch->vfo_nxdn_key - 1u : 0;
++	c->aes_tx = number == 0 && !vfo_nxdn_scrambled(ch) && ch->vfo_nxdn_key != 0;
++	c->aes_kid = c->aes_tx ? (uint8_t)vfo_nxdn_kid(ch) : 0;
+ #endif
+ 	c->rx_ran = set.rx_ran;
+ 	c->tx_ran = set.tx_ran;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 46c850a..7095105 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11557,7 +11557,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #if CONFIG_NXDN
+ 		case RADIO_MODE_NXDN:
+ 			if (req->arg <= (int32_t)NXDN_CP_KID_MAX)
+-				v->vfo_nxdn_key = (uint8_t)(req->arg + 1);
++				v->vfo_nxdn_key = (v->vfo_nxdn_key & VFO_NXDN_S_KEY) | (uint8_t)(req->arg + 1);
+ 			break;
+ #endif
+ #if CONFIG_DMR_PRIVACY
+@@ -11626,11 +11626,18 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 			sm->view.ch.vfo_digital = sm->vfo_ch.vfo_digital;
+ 		}
+ 		if (req->arg2 != VFO_VARIANT_DEFAULT) {
+-			if (!sm->view.vfo || req->arg2 > VFO_VARIANT_SECOND)
++			uint32_t rate = req->arg2;
++			if (CONFIG_NXDN_SCRAMBLER && req->arg == RADIO_MODE_NXDN)
++				rate &= ~VFO_VARIANT_NXDN_S;
++			if (!sm->view.vfo || rate < VFO_VARIANT_FIRST || rate > VFO_VARIANT_SECOND)
+ 				break;
+ #if CONFIG_NXDN
+-			if (req->arg == RADIO_MODE_NXDN && radio_nxdn_fit(req->arg2 == VFO_VARIANT_SECOND))
+-				sm->vfo_ch.vfo_digital = (uint8_t)((sm->vfo_ch.vfo_digital & ~VFO_DIG_NXDN_MASK) | req->arg2);
++			if (req->arg == RADIO_MODE_NXDN) {
++				if (!radio_nxdn_fit(rate == VFO_VARIANT_SECOND))
++					break;
++				vfo_nxdn_select(&sm->vfo_ch, (uint8_t)req->arg2);
++				sm->view.ch.vfo_nxdn_key = sm->vfo_ch.vfo_nxdn_key;
++			}
+ #endif
+ #if CONFIG_YSF
+ 			if (req->arg == RADIO_MODE_YSF && radio_ysf_fit(req->arg2 == VFO_VARIANT_SECOND))
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index ecaf025..5e93f1d 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1442,6 +1442,12 @@ static int vfo_key_step(int32_t current, int dir)
+ {
+ 	if (view->ch.mode == RADIO_MODE_P25)
+ 		return codeplug_aes_key_step(P25_ALGID_AES256, current, dir, 0, UINT16_MAX);
++#if CONFIG_NXDN_SCRAMBLER
++	if (view->ch.mode == RADIO_MODE_NXDN && vfo_nxdn_scrambled(&view->ch)) {
++		int next = codeplug_key_step(NXDN_CIPHER_SCRAMBLE, 2, current, dir, 0, NXDN_CP_KID_MAX);
++		return next >= 0 ? next : codeplug_key_step(NXDN_CIPHER_SCRAMBLE, 2, -1, dir, 0, NXDN_CP_KID_MAX);
++	}
++#endif
+ 	if (view->ch.mode == RADIO_MODE_NXDN)
+ 		return codeplug_aes_key_step(NXDN_CIPHER_AES, current, dir, 0, NXDN_CP_KID_MAX);
+ 	if (dir > 0 && current == -2)
+@@ -1689,6 +1695,8 @@ static void quick_activate(int tile)
+ 		if (view->vfo && view->ch.mode == RADIO_MODE_NXDN) {
+ 			uint8_t to = (view->nxdn.flags & RADIO_NXDN_9600) ?
+ 				VFO_VARIANT_FIRST : VFO_VARIANT_SECOND;
++			if (vfo_nxdn_scrambled(&view->ch))
++				to |= VFO_VARIANT_NXDN_S;
+ 			if (!ui_svc_vfo_mode(RADIO_MODE_NXDN, to))
+ 				ui_toast(TR(WHY_NOT_IN_BUILD, "Not in this build"));
+ 			break;
+@@ -1718,7 +1726,8 @@ static void quick_activate(int tile)
+ 		ui_st.aes_edit = ui_vfo_aes_id(view);
+ 		ui_st.quick_edit = true;
+ 		if (view->ch.mode != RADIO_MODE_DMR && ui_st.aes_edit < 0 && vfo_key_step(-1, 1) < 0)
+-			ui_toast(TR(CHAN_TOAST_NO_AES_KEY, "Load AES-256 keys with the CPS"));
++			ui_toast(view->ch.mode == RADIO_MODE_NXDN && vfo_nxdn_scrambled(&view->ch) ?
++				"NXDN-S: KID? (CPS)" : TR(CHAN_TOAST_NO_AES_KEY, "Load AES-256 keys with the CPS"));
+ 		break;
+ #endif
+ 	case QT_MODE: {
+@@ -1743,6 +1752,9 @@ static void quick_activate(int tile)
+ 			{ RADIO_MODE_FM, 0, 0 }, { RADIO_MODE_DMR, 0, 0 }, { RADIO_MODE_P25, 0, UI_FEAT_P25 },
+ 			{ RADIO_MODE_NXDN, VFO_VARIANT_FIRST, UI_FEAT_NXDN },
+ 			{ RADIO_MODE_NXDN, VFO_VARIANT_SECOND, UI_FEAT_NXDN },
++#if CONFIG_NXDN_SCRAMBLER && CONFIG_AIR_AES
++			{ RADIO_MODE_NXDN, VFO_VARIANT_NXDN_S, UI_FEAT_NXDN },
++#endif
+ 			{ RADIO_MODE_YSF, VFO_VARIANT_DEFAULT, UI_FEAT_YSF },
+ #if CONFIG_M17
+ 			{ RADIO_MODE_M17, 0, UI_FEAT_M17 },
+@@ -1763,10 +1775,21 @@ static void quick_activate(int tile)
+ 				current = i;
+ 		for (unsigned step = 1; step < count; step++) {
+ 			unsigned i = (current + step) % count;
++			uint8_t next = modes[i].variant;
++#if CONFIG_NXDN_SCRAMBLER
++			if (next == VFO_VARIANT_NXDN_S)
++				next |= (view->nxdn.flags & RADIO_NXDN_9600) ? VFO_VARIANT_SECOND : VFO_VARIANT_FIRST;
++#endif
+ 			if ((modes[i].feature == 0 || (features & modes[i].feature)) &&
+ 			    (modes[i].mode != RADIO_MODE_DMR || CONFIG_VFO_DMR) &&
+ 			    (modes[i].variant != VFO_VARIANT_AM || radio_am_vfo_allowed(view->ch.rx_hz)) &&
+-			    ui_svc_vfo_mode(modes[i].mode, modes[i].variant)) {
++			    ui_svc_vfo_mode(modes[i].mode, next)) {
++#if CONFIG_NXDN_SCRAMBLER
++				if (modes[i].variant == VFO_VARIANT_NXDN_S) {
++					ui_toast("NXDN Scrambler");
++					break;
++				}
++#endif
+ 				static char msg[18];
+ 				sbuf_t b;
+ 				sb_init(&b, msg, sizeof msg);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3063,10 +3063,9 @@ static void ced_air_read(uint16_t number, const channel_t *ch)
+ 			c->rate9600 = (v->nxdn.flags & RADIO_NXDN_9600) != 0;
+ 			c->rx_ran = v->nxdn.rx_ran;
+ 			c->tx_ran = v->nxdn.tx_ran;
+-			c->aes = ch->vfo_nxdn_key != 0;
+-			c->kid = c->aes ? ch->vfo_nxdn_key - 1u : 0;
+ 			c->trunk = v->nxdn.trunk != RADIO_NXDN_TRUNK_OFF;
+ 			c->trunk_all = v->nxdn.trunk == RADIO_NXDN_TRUNK_ALL;
++			nxdn_conv_vfo_key(c, ch);
+ 		} else if (nxdn_conv_load(number, ch, &cfg)) {
+ 			*c = cfg.conv;
+ 		} else {
+@@ -3158,6 +3157,9 @@ static bool ced_cm_ok(uint8_t m, const channel_t *c)
+ #endif
+ #if CONFIG_NXDN
+ 	case CM_NXDN_4800:
++#if CONFIG_NXDN_SCRAMBLER
++	case CM_NXDN_S:
++#endif
+ 	case CM_NXDN_9600: return radio_nxdn_fits() && !listen;
+ #endif
+ #if CONFIG_YSF
+@@ -3188,6 +3190,10 @@ static uint8_t ced_cm_now(const channel_t *c)
+ 	if (ced_is_p25(c))
+ 		return CM_P25;
+ #if CONFIG_NXDN
++#if CONFIG_NXDN_SCRAMBLER
++	if (ced_is_nxdn(c) && ced_air.nxdn.scramble)
++		return CM_NXDN_S;
++#endif
+ 	if (ced_is_nxdn(c))
+ 		return ced_air.nxdn.rate9600 ? CM_NXDN_9600 : CM_NXDN_4800;
+ #endif
+@@ -3233,3 +3239,3 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ #if CONFIG_NXDN
+-	if (m == CM_NXDN_4800 || m == CM_NXDN_9600) {
++	if (m == CM_NXDN_4800 || m == CM_NXDN_9600 || m == CM_NXDN_S) {
+ 		if (!ced_is_nxdn(c)) {
+@@ -3240,7 +3246,20 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ 				ced_air.nxdn.rx_ran = ced_air.nxdn.tx_ran = NXDN_CP_TX_RAN_DEFAULT;
+ 			}
+ 		}
+-		ced_air.nxdn.rate9600 = m == CM_NXDN_9600;
++#if CONFIG_NXDN_SCRAMBLER
++		if (m == CM_NXDN_S) {
++			// The Rate row remains available. A new selection needs an explicit Scrambler key.
++			ced_air.nxdn.trunk = ced_air.nxdn.trunk_all = ced_air.nxdn.aes = false;
++			ced_air.nxdn.scramble = true;
++			ced_air.nxdn.kid = ced_is_nxdn(&ced_orig) && ced_air_orig.nxdn.scramble ?
++				ced_air_orig.nxdn.kid : UINT8_MAX;
++		} else if (ced_air.nxdn.scramble) {
++			ced_air.nxdn.scramble = false;
++			ced_air.nxdn.kid = 0;
++		}
++#endif
++		if (m != CM_NXDN_S)
++			ced_air.nxdn.rate9600 = m == CM_NXDN_9600;
+ 	}
+ #endif
+ #if CONFIG_YSF
+@@ -3289,6 +3308,7 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ 	case CM_DMR: c->mode = RADIO_MODE_DMR; break;
+ 	case CM_P25: c->mode = RADIO_MODE_P25; break;
+ 	case CM_NXDN_4800:
++	case CM_NXDN_S:
+ 	case CM_NXDN_9600: c->mode = RADIO_MODE_NXDN; break;
+ 	case CM_YSF: c->mode = RADIO_MODE_YSF; break;
+ 	case CM_M17: c->mode = RADIO_MODE_M17; break;
+@@ -3300,3 +3320,3 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ 	if ((m == CM_P25 && ced_orig.kind == CODEPLUG_KIND_P25) ||
+-	    ((m == CM_NXDN_4800 || m == CM_NXDN_9600) &&
++	    ((m == CM_NXDN_4800 || m == CM_NXDN_9600 || m == CM_NXDN_S) &&
+ 	     (ced_orig.kind == CODEPLUG_KIND_NXDN || ced_orig.kind == CODEPLUG_KIND_NXDN_SCRAMBLER)) ||
+@@ -3383,7 +3403,7 @@ static void ced_build(void)
+ #endif
+ 		}
+ #if CONFIG_NXDN_SCRAMBLER
+-		if (r == CE_TRUNK && nxdn && ced_air.nxdn.scramble)
++		if ((r == CE_TRUNK || r == CE_AES) && nxdn && ced_air.nxdn.scramble)
+ 			continue;
+ #endif
+ 		if ((r == CE_DMR_PRIVACY || r == CE_DMR_KEY) &&
+@@ -3713,6 +3733,10 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 		// What the radio does with it: a listen band is AM or FM whatever the channel says
+ 		if (ced_is_p25(ch))
+ 			sb_str(&b, "P25");
++#if CONFIG_NXDN_SCRAMBLER
++		else if (ced_is_nxdn(ch) && ced_air.nxdn.scramble)
++			sb_str(&b, TEXT_ALT_OPEN "NXDN Scrambler" TEXT_ALT_NEXT "NXDN-S" TEXT_ALT_CLOSE);
++#endif
+ 		else if (ced_is_nxdn(ch))
+ #if CONFIG_NXDN
+ 			sb_str(&b, ced_air.nxdn.rate9600 ? "NXDN 9600" : "NXDN 4800");
+@@ -4004,6 +4028,10 @@ static bool ced_dstar_route_changed(void)
+ static const char *ced_problem(void)
+ {
+ 	const channel_t *c = &ced_ch;
++#if CONFIG_NXDN_SCRAMBLER
++	if (ced_is_nxdn(c) && ced_air.nxdn.scramble && ced_air.nxdn.kid > NXDN_CP_KID_MAX)
++		return "NXDN-S: KID? (CPS)";
++#endif
+ 	if (c->name[0] == 0)
+ 		return TR(TOAST_NAME_FIRST, "Give it a name first");
+ 	if (!board_in_band(c->rx_hz, false))
+@@ -4162,7 +4190,8 @@ static void ced_spin(int dir)
+ #endif
+ #if CONFIG_NXDN_SCRAMBLER
+ 	case CE_NXDN_SCRAMBLER:
+-		ced_val = ced_scramble_step(ced_val, dir);
++		if (ced_scramble_keys)
++			ced_val = ced_scramble_step(ced_val == UINT8_MAX ? -1 : ced_val, dir);
+ 		break;
+ #endif
+ 	case CE_POWER: {
+@@ -4564,6 +4593,8 @@ static void chinfo_select(uint16_t i, bool hold)
+ 	case CE_NXDN_SCRAMBLER:
+ 		ced_edit = r;
+ 		ced_val = ced_scramble_id();
++		if (!ced_scramble_keys)
++			ui_toast("NXDN-S: KID? (CPS)");
+ 		break;
+ #endif
+ 	case CE_RX:
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 5edee36..de3e939 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -634,6 +634,8 @@ static const char *mode_word(const radio_view_t *v)
+ 		}
+ 	}
+ #endif
++	if (v->vfo && v->ch.mode == RADIO_MODE_NXDN && vfo_nxdn_scrambled(&v->ch))
++		return "NXDN-S";
+ 	return v->ch.mode == RADIO_MODE_FM && v->am ? "AM" : ui_mode_name(v->ch.mode);
+ }
+ 
+@@ -5878,6 +5880,8 @@ const char *ui_vfo_mode_name(uint8_t mode, uint8_t variant)
+ {
+ 	if (mode == RADIO_MODE_FM && variant == VFO_VARIANT_AM)
+ 		return "AM RX";
++	if (mode == RADIO_MODE_NXDN && (variant & VFO_VARIANT_NXDN_S))
++		return "NXDN-S";
+ 	if (mode == RADIO_MODE_NXDN)
+ 		return variant == VFO_VARIANT_SECOND ? "NXDN96" : "NXDN48";
+ 	if (mode == RADIO_MODE_YSF)
+@@ -5889,6 +5893,8 @@ uint8_t ui_vfo_variant(const radio_view_t *v)
+ {
+ 	if (v->vfo_am)
+ 		return VFO_VARIANT_AM;
++	if (v->ch.mode == RADIO_MODE_NXDN && vfo_nxdn_scrambled(&v->ch))
++		return VFO_VARIANT_NXDN_S;
+ 	if (v->ch.mode == RADIO_MODE_NXDN && (v->ch.vfo_digital & VFO_DIG_NXDN_MASK))
+ 		return v->ch.vfo_digital & VFO_DIG_NXDN_MASK;
+ 	if (v->ch.mode == RADIO_MODE_YSF)
+@@ -5911,7 +5917,7 @@ int32_t ui_vfo_aes_id(const radio_view_t *v)
+ 		if (ch->vfo_digital & VFO_DIG_DMR_AES128)
+ 			return VFO_DMR_AES128_ID_BASE + ch->dmr_privacy_key;
+ 		return ch->dmr_privacy_key != 0 ? (int32_t)ch->dmr_privacy_key : -2;
+-	case RADIO_MODE_NXDN: return (int32_t)ch->vfo_nxdn_key - 1;
++	case RADIO_MODE_NXDN: return vfo_nxdn_kid(ch);
+ 	case RADIO_MODE_P25: return ch->vfo_digital & VFO_DIG_P25_AES ? (int32_t)ch->vfo_p25_kid : -1;
+ 	default: return -1;
+ 	}
+@@ -5962,7 +5968,7 @@ uint8_t ui_quick_kind(int pos, const radio_view_t *v)
+ 	}
+ #if CONFIG_NXDN
+ 	if (v->vfo && v->ch.mode == RADIO_MODE_NXDN && pos == 8)
+-		return QT_NXDN_TRUNK;	// in place of Bright (Settings keeps it)
++		return vfo_nxdn_scrambled(&v->ch) ? QT_TONE : QT_NXDN_TRUNK;	// rate instead of trunking for NXDN-S
+ #endif
+ 	if (v->vfo && (kind == QT_MONITOR || kind == QT_PRIVACY || (air_mode && kind == QT_VOX)))
+ 		return QT_SPLIT;	// the VFO's TX frequency; Monitor stays on its key, privacy on channels
+@@ -6016,7 +6022,8 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 	sbuf_t b;
+ 	sb_init(&b, label, label_len);
+ 	sb_chr(&b, (char)('1' + tile));
+-	sb_str(&b, aes128 ? TEXT_ALT_OPEN "AES-128" TEXT_ALT_NEXT "128" TEXT_ALT_CLOSE : tr(names[kind]));
++	bool scrambler = kind == QT_AES && v->ch.mode == RADIO_MODE_NXDN && vfo_nxdn_scrambled(&v->ch);
++	sb_str(&b, scrambler ? "KID" : aes128 ? TEXT_ALT_OPEN "AES-128" TEXT_ALT_NEXT "128" TEXT_ALT_CLOSE : tr(names[kind]));
+ 	if (kind == QT_AIR_CODE) {
+ 		sb_init(&b, label, label_len);
+ 		sb_chr(&b, (char)('1' + tile));
+@@ -6075,7 +6082,9 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		return v->ch.mode == RADIO_MODE_FM;
+ 	}
+ 	case QT_AES: {
+-		if (aes >= 0)
++		if (scrambler && aes < 0)
++			sb_str(&b, "--");
++		else if (aes >= 0)
+ 			sb_u32(&b, (uint32_t)(aes128 ? aes - VFO_DMR_AES128_ID_BASE : aes), 1);
+ 		else if (aes == -2)
+ 			sb_str(&b, TR(VALUE_DEFAULT, "Default"));
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index ca74b52..4cb6e27 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -372,7 +372,9 @@ bool ui_svc_vfo_mode(uint8_t mode, uint8_t variant)
+ 	}
+ #endif
+ #if CONFIG_NXDN
+-	if (mode == RADIO_MODE_NXDN && radio_nxdn_fit(variant == VFO_VARIANT_SECOND) != 0) {
++	uint8_t rate = CONFIG_NXDN_SCRAMBLER ? variant & ~VFO_VARIANT_NXDN_S : variant;
++	if (mode == RADIO_MODE_NXDN && (rate == VFO_VARIANT_FIRST || rate == VFO_VARIANT_SECOND) &&
++	    radio_nxdn_fit(rate == VFO_VARIANT_SECOND) != 0) {
+ 		radio_req_vfo_mode(mode, variant);
+ 		return true;
+ 	}
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index bb37c50..96dcecb 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1362,9 +1362,8 @@ static bool nxdn_save_now(uint16_t number, const channel_t *ch, const nxdn_conv_
+ 	radio_nxdn_settings(&s);
+ 	nxdn_conv_t conv = { .rate9600 = s.rate9600, .rx_ran = s.rx_ran, .tx_ran = s.tx_ran,
+ 			     .squelch = s.rx_gid != 0 ? NXDN_SQUELCH_SELECTIVE : NXDN_SQUELCH_RAN,
+-			     .trunk = s.trunk != RADIO_NXDN_TRUNK_OFF, .trunk_all = s.trunk == RADIO_NXDN_TRUNK_ALL,
+-			     .aes = ch->vfo_nxdn_key != 0,
+-			     .kid = ch->vfo_nxdn_key == 0 ? 0 : ch->vfo_nxdn_key - 1u };
++			     .trunk = s.trunk != RADIO_NXDN_TRUNK_OFF, .trunk_all = s.trunk == RADIO_NXDN_TRUNK_ALL };
++	nxdn_conv_vfo_key(&conv, ch);
+ 	uint8_t variant = ch->vfo_digital & VFO_DIG_NXDN_MASK;
+ 	if (variant != 0)
+ 		conv.rate9600 = variant == VFO_VARIANT_SECOND;
+@@ -1519,9 +1518,8 @@ static bool air_quick_save(bool *ok, bool *missing)
+ 			radio_nxdn_settings_t base;
+ 			radio_nxdn_settings(&base);
+ 			conv = (nxdn_conv_t){ .rate9600 = base.rate9600, .rx_ran = base.rx_ran, .tx_ran = base.tx_ran,
+-				.squelch = base.rx_gid != 0 ? NXDN_SQUELCH_SELECTIVE : NXDN_SQUELCH_RAN,
+-				.aes = job_ch.vfo_nxdn_key != 0,
+-				.kid = job_ch.vfo_nxdn_key == 0 ? 0 : job_ch.vfo_nxdn_key - 1u };
++				.squelch = base.rx_gid != 0 ? NXDN_SQUELCH_SELECTIVE : NXDN_SQUELCH_RAN };
++			nxdn_conv_vfo_key(&conv, &job_ch);
+ 			uint8_t variant = job_ch.vfo_digital & VFO_DIG_NXDN_MASK;
+ 			if (variant != 0)
+ 				conv.rate9600 = variant == VFO_VARIANT_SECOND;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 39d9974..d8685ff 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -10585,6 +10585,37 @@ static void test_nxdn_scrambler(void)
+ 	CHECK(sm.view.state == RS_TX_DENIED && !hw.keyed && hw.tx_calls == before);
+ 	CHECK(sm.view.tx_deny == (CONFIG_NXDN_SCRAMBLER ? TXDENY_REFUSED : TXDENY_MODE));
+ 	req(RREQ_PTT, 0);
++#if CONFIG_NXDN_SCRAMBLER && CONFIG_AIR_AES
++	// VFO: selecting the mode with no key must never key a clear call, even with an AES ID set.
++	req(RREQ_VFO, 1);
++	req(RREQ_VFO_SET, 446100000);
++	radio_req_vfo_mode(RADIO_MODE_NXDN, VFO_VARIANT_SECOND);
++	radio_req_vfo_aes(RADIO_MODE_NXDN, 0);
++	CHECK(sm.view.ch.vfo_nxdn_key == 1);
++	radio_req_vfo_mode(RADIO_MODE_NXDN, VFO_VARIANT_NXDN_S | VFO_VARIANT_SECOND);
++	CHECK(vfo_nxdn_scrambled(&sm.view.ch) && vfo_nxdn_kid(&sm.view.ch) == -1);
++	req(RREQ_PTT, 1);
++	CHECK(sm.view.state == RS_TX_DENIED && !hw.keyed && hw.tx_calls == before);
++	req(RREQ_PTT, 0);
++	kv_t3_set(CODEPLUG_KEY_TRAFFIC, key4, sizeof key4);
++	radio_req_vfo_aes(RADIO_MODE_NXDN, 4);
++	for (uint8_t variant = VFO_VARIANT_FIRST; variant <= VFO_VARIANT_SECOND; variant++) {
++		radio_req_vfo_mode(RADIO_MODE_NXDN, VFO_VARIANT_NXDN_S | variant);
++		CHECK(vfo_nxdn_scrambled(&sm.view.ch) && vfo_nxdn_kid(&sm.view.ch) == 4);
++		CHECK(((sm.view.nxdn.flags & RADIO_NXDN_9600) != 0) == (variant == VFO_VARIANT_SECOND));
++		nfar_begin(variant == VFO_VARIANT_SECOND, 1, 2001, false, 20);
++		req(RREQ_PTT, 1);
++		CHECK(sm.view.state == RS_TX && hw.keyed);
++		run(1550);
++		req(RREQ_PTT, 0);
++		run(600);
++		CHECK(nfar_heard.call.vcall.cipher == NXDN_CIPHER_SCRAMBLE && nfar_heard.call.vcall.key_id == 4);
++		nfar_stop();
++	}
++	radio_req_vfo_mode(RADIO_MODE_NXDN, VFO_VARIANT_FIRST);
++	CHECK(sm.view.ch.vfo_nxdn_key == 0);
++	kv_t3_clear();
++#endif
+ 	nxdn_defaults();
+ 	memset(stored_nxdn, 0, sizeof stored_nxdn);
+ }
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index bfdc855..1538367 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2505,12 +2505,12 @@ bool ui_svc_vfo_mode(uint8_t mode, uint8_t variant)
+ 		view.ch.rx_only = view.vfo_am;
+ 	}
+ 	if (mode == RADIO_MODE_NXDN)
+-		view.ch.vfo_digital = (uint8_t)((view.ch.vfo_digital & ~VFO_DIG_NXDN_MASK) | variant);
++		vfo_nxdn_select(&view.ch, variant);
+ 	if (mode == RADIO_MODE_YSF)
+ 		view.ch.vfo_digital = (uint8_t)((view.ch.vfo_digital & ~VFO_DIG_YSF_MASK) | (variant << 2));
+ #if CONFIG_NXDN
+ 	if (mode == RADIO_MODE_NXDN)
+-		view.nxdn.flags = variant == VFO_VARIANT_SECOND ? RADIO_NXDN_9600 : 0;
++		view.nxdn.flags = (variant & VFO_DIG_NXDN_MASK) == VFO_VARIANT_SECOND ? RADIO_NXDN_9600 : 0;
+ #endif
+ #if CONFIG_YSF
+ 	if (mode == RADIO_MODE_YSF) {
+@@ -2539,7 +2539,7 @@ bool ui_svc_vfo_aes(uint8_t mode, int32_t kid)
+ 			view.ch.vfo_p25_kid = (uint16_t)kid;
+ 		}
+ 	} else if (mode == RADIO_MODE_NXDN) {
+-		view.ch.vfo_nxdn_key = (uint8_t)(kid + 1);
++		view.ch.vfo_nxdn_key = (view.ch.vfo_nxdn_key & VFO_NXDN_S_KEY) | (uint8_t)(kid + 1);
+ 	} else {
+ 		return false;
+ 	}
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index f14aed2..827350b 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -33,6 +33,22 @@
+ #define ADV_BELOW_DIAG_N	0
+ #endif
+ 
++// Mode passes NXDN Scrambler once, immediately after NXDN 9600.
++#if CONFIG_NXDN_SCRAMBLER
++#define NXDN_S_STEP "ok "
++#define NXDN_S_N 1
++#else
++#define NXDN_S_STEP ""
++#define NXDN_S_N 0
++#endif
++#if CONFIG_NXDN_SCRAMBLER && CONFIG_AIR_AES
++#define NXDN_S_QUICK " 4"
++#define NXDN_S_QUICK_N 1
++#else
++#define NXDN_S_QUICK ""
++#define NXDN_S_QUICK_N 0
++#endif
++
+ #if CONFIG_DSTAR
+ #define TOOLS_DSTAR_BACK "up "
+ #define TOOLS_DSTAR_N 1
+@@ -234,17 +250,17 @@ static const flow_t flows[] = {
+ 	  "focus=Mode shows=NXDN_4800 shows=RAN hides=NAC", 1, false },
+ 	{ "P25 channel's mode to NXDN 9600", "p25 nxdn dlmode:p25 ok 5 up up up ok down down", "ok ok",
+ 	  "focus=Mode shows=NXDN_9600", 2, false },
+-	{ "P25 channel's mode to FM", "p25 nxdn dlmode:p25 ok 5 up up up ok down down", "ok ok ok", "shows=FM hides=NAC", 3,
++	{ "P25 channel's mode to FM", "p25 nxdn dlmode:p25 ok 5 up up up ok down down", NXDN_S_STEP "ok ok ok", "shows=FM hides=NAC", 3 + NXDN_S_N,
+ 	  false },
+ 	// A slip on Mode is taken back by stepping on: NXDN twice, FM, DMR, then P25 again with its NAC
+-	{ "P25 channel's mode: back to P25", "p25 nxdn dlmode:p25 ok 5 up up up ok down down", "ok ok ok ok ok",
+-	  "focus=Mode shows=P25 shows=NAC shows=293", 5, false },
++	{ "P25 channel's mode: back to P25", "p25 nxdn dlmode:p25 ok 5 up up up ok down down", NXDN_S_STEP "ok ok ok ok ok",
++	  "focus=Mode shows=P25 shows=NAC shows=293", 5 + NXDN_S_N, false },
+ 	// A stored P25 channel: stepping all the way round (NXDN twice, FM, DMR) is back to it, nothing to save
+ 	{ "P25 edit: pick and save talkgroup", "chkind:3,p25 ok 5 ok down down down down down down down down",
+ 	  "expect:focus=Talkgroup_/_unit expect:shows=TG_3100 ok expect:screen=chpick down ok long:ok",
+ 	  "screen=channel shows=TG_91 writes=1", 4, true },
+-	{ "stored P25 channel: Mode steps back to P25", "p25 nxdn chkind:3,p25 ok 5 ok down down", "ok ok ok ok ok long:ok",
+-	  "focus=Mode shows=P25 shows=NAC toast=No_changes_to_save", 6, false },
++	{ "stored P25 channel: Mode steps back to P25", "p25 nxdn chkind:3,p25 ok 5 ok down down", NXDN_S_STEP "ok ok ok ok ok long:ok",
++	  "focus=Mode shows=P25 shows=NAC toast=No_changes_to_save", 6 + NXDN_S_N, false },
+ 	{ "stored P25 channel made DMR: a change", "chkind:3,p25 ok 5 ok down down ok ok", "back",
+ 	  "screen=discard shows=Discard_the_changes", 1, false },
+ 	// Saving it as FM takes its P25 settings away: asked first, keep editing the default
+@@ -276,17 +292,29 @@ static const flow_t flows[] = {
+ 	{ "NXDN trunk: every group", "dlmode:nxdn ok 5 up up up ok down down down down down", "ok ok",
+ 	  "focus=Trunk shows=All_groups", 2, false },
+ #if CONFIG_NXDN_SCRAMBLER
++	{ "NXDN Scrambler mode refuses a missing key", "nxdn dlmode:nxdn ok 5 up up up ok down down", "ok long:ok",
++	  "writes=0 toast=NXDN-S:_KID?_(CPS)", 2, false },
++	{ "NXDN Scrambler beside NXDN96", "scrambler-key nxdn dlmode:nxdn ok 5 up up up ok down down", "ok",
++	  "focus=Mode shows=NXDN_Scrambler hides=Trunk", 1, false },
++#if CONFIG_AIR_AES
++	{ "VFO NXDN Scrambler beside NXDN96", "nxdn vfokey quick 4 4 4", "4",
++	  "mode=nxdn toast=NXDN_Scrambler shows=NXDN-S shows=KID hides=AES", 1, false },
++	{ "VFO NXDN Scrambler key and speed", "scrambler-key nxdn vfokey quick 4 4 4 4", "3 up ok 9",
++	  "mode=nxdn vfoaes=7 shows=NXDN48", 4, false },
++#endif
++	{ "NXDN Scrambler mode saves key", "scrambler-key nxdn dlmode:nxdn ok 5 up up up ok down down ok", "up up up up ok up ok long:ok",
++	  "writes=1 saved_scrambler_id=7 toast=Saved_as_channel_41", 8, true },
+ 	{ "NXDN scrambler installed key", "scrambler-key dlmode:nxdn ok 5 up up up ok up up", "ok up ok long:ok",
+ 	  "writes=1 saved_scrambler_id=7 toast=Saved_as_channel_41", 4, true },
+ #endif
+ 	{ "NXDN RAN: saved with the channel", "dlmode:nxdn ok 5 up up up ok down down down ok 1 7 ok", "long:ok",
+ 	  "writes=1 toast=Saved_as_channel_41", 1, true },
+ 	// From NXDN 9600 the row goes to FM, then round through DMR and P25 to NXDN at 4800 and back to 9600
+-	{ "NXDN channel's mode to FM", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", "ok", "shows=FM hides=RAN", 1, false },
+-	{ "NXDN channel's mode: 4800", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", "ok ok ok ok",
+-	  "focus=Mode shows=NXDN_4800 shows=RAN", 4, false },
+-	{ "NXDN channel's mode: back to NXDN", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", "ok ok ok ok ok",
+-	  "focus=Mode shows=NXDN_9600 shows=RAN", 5, false },
++	{ "NXDN channel's mode to FM", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", NXDN_S_STEP "ok", "shows=FM hides=RAN", 1 + NXDN_S_N, false },
++	{ "NXDN channel's mode: 4800", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", NXDN_S_STEP "ok ok ok ok",
++	  "focus=Mode shows=NXDN_4800 shows=RAN", 4 + NXDN_S_N, false },
++	{ "NXDN channel's mode: back to NXDN", "p25 nxdn dlmode:nxdn ok 5 up up up ok down down", NXDN_S_STEP "ok ok ok ok ok",
++	  "focus=Mode shows=NXDN_9600 shows=RAN", 5 + NXDN_S_N, false },
+ 	{ "stored NXDN channel as FM: Save asks", "chkind:3,nxdn ok 5 ok down down ok", "long:ok",
+ 	  "screen=discard shows=Save_as_FM? shows=NXDN_settings_will_be shows=removed writes=0", 1, false },
+ #endif
+@@ -748,7 +776,7 @@ static const flow_t flows[] = {
+ 	{ "M DMR channel's mode to NXDN 4800", "p25 nxdn ok 5 ok down down", "ok ok",
+ 	  "focus=Mode shows=NXDN_4800 shows=RAN hides=Timeslot", 2, false },
+ 	{ "M DMR channel's mode to NXDN 9600", "p25 nxdn ok 5 ok down down", "ok ok ok", "shows=NXDN_9600", 3, false },
+-	{ "M DMR channel's mode to FM", "p25 nxdn ok 5 ok down down", "ok ok ok ok", "shows=FM hides=Color_code hides=NAC", 4,
++	{ "M DMR channel's mode to FM", "p25 nxdn ok 5 ok down down", NXDN_S_STEP "ok ok ok ok", "shows=FM hides=Color_code hides=NAC", 4 + NXDN_S_N,
+ 	  false },
+ 	{ "M DMR channel made P25: saved", "p25 nxdn ok 5 ok down down ok", "long:ok", "writes=1 toast=Saved_channel_3 shows=P25", 1,
+ 	  true },
+@@ -765,8 +793,8 @@ static const flow_t flows[] = {
+ 	{ "M on a radio with AM: an FM channel made AM, saved", "am ok 5 up up ok down down ok", "long:ok",
+ 	  "writes=1 toast=Saved_channel_1 shows=AM", 1, true },
+ #if CONFIG_P25 && CONFIG_NXDN
+-	{ "M on a radio with AM: a DMR channel's mode round to AM", "am p25 nxdn ok 5 ok down down", "ok ok ok ok ok",
+-	  "focus=Mode shows=AM hides=Color_code", 5, false },
++	{ "M on a radio with AM: a DMR channel's mode round to AM", "am p25 nxdn ok 5 ok down down", NXDN_S_STEP "ok ok ok ok ok",
++	  "focus=Mode shows=AM hides=Color_code", 5 + NXDN_S_N, false },
+ #endif
+ #if CONFIG_YSF
+ 	{ "Stored channel editor offers one YSF mode", "dlmode:ysf ok 5 ok down down", "ok",
+@@ -1182,8 +1210,8 @@ static const flow_t flows[] = {
+ 	{ "S VFO DMR: select a CPS AES-128 key", "vfokey quick 4 back", "quick 5 up up up ok", "vfoaes=354", 6, false },
+ 	{ "S VFO DMR: AES-128 is distinct in Quick", "vfokey quick 4 back", "quick 5 up up up", "screen=quick shows=128 shows=98", 5, false },
+ #endif
+-	{ "S VFO mode: NXDN back to FM", "nxdn ok 4 up ok quick 4 back quick 4 back", "quick 4 4 4", "toast=VFO:_FM mode=fm",
+-	  4, false },
++	{ "S VFO mode: NXDN back to FM", "nxdn ok 4 up ok quick 4 back quick 4 back", "quick 4 4 4" NXDN_S_QUICK, "toast=VFO:_FM mode=fm",
++	  4 + NXDN_S_QUICK_N, false },
+ 	{ "S VFO mode: P25 shows on the strip", "p25 ok 4 up ok quick 4 back quick 4 back", "", "mode=p25 screen=home shows=P25",
+ 	  0, false },
+ 	{ "S VFO DMR: color code 7", "ok 4 up ok quick 4 back", "quick 3 7 ok", "cc=7 temporary=0", 4, false },

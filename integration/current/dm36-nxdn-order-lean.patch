@@ -1,0 +1,14 @@
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3103,8 +3103,8 @@
+ 
+ #if CONFIG_CHANNEL_EDIT
+ // The modes the Mode row steps through, in this order: FM, AM, DMR, P25, NXDN at 4800 and at 9600 bit/s,
+-// YSF, M17
+-enum { CM_FM, CM_AM, CM_DMR, CM_P25, CM_NXDN_4800, CM_NXDN_9600, CM_YSF, CM_M17, CM_AUTO, CM_COUNT,
++// NXDN Scrambler, YSF, M17
++enum { CM_FM, CM_AM, CM_DMR, CM_P25, CM_NXDN_4800, CM_NXDN_9600, CM_NXDN_S, CM_YSF, CM_M17, CM_AUTO, CM_COUNT,
+        CM_OTHER = 0xFF };
+ 
+ // Whether this build and radio run step m for a channel received on c's frequency. A listen band (the air band, the
