@@ -510,7 +510,7 @@ index 45179c4..811636f 100644
 +// This is not A1A and must never fall back to a live microphone.
 +static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t now_ms)
 +{
-+	static const subtone_t none = { TONE_NONE, 0 };
++	// Keep the channel access tone running through Morse marks and gaps.
 +	if (!cw_tool_available(sm) || cw_tool_in_use(sm) || sm->cw_audio_guard || sm->power_off_req ||
 +	    voice_streaming() || beep_morse_busy() || permit_busy() ||
 +	    board.radio->tx_tone == NULL || board.radio->tx_tone_key == NULL ||
@@ -535,7 +535,7 @@ index 45179c4..811636f 100644
 +	sm->cw_rf_start_ms = now_ms;
 +	outputs(sm);
 +	const channel_t *ch = &sm->view.ch;
-+	if (!key_tx(sm, ch->tx_hz, (radio_bw_t)ch->bw, sm->view.power, &none) ||
++	if (!key_tx(sm, ch->tx_hz, (radio_bw_t)ch->bw, sm->view.power, &ch->tx_tone) ||
 +	    !board.radio->tx_tone(sm->view.cw.pitch_hz) ||
 +	    !board.radio->tx_tone_key(false)) {
 +		cw_rf_stop(sm, now_ms);
