@@ -117,5 +117,5 @@ index 5caa86c..1491ce9 100644
 -		puts("Startup photo and owner text passed in Bubble and Classic styles");
 +		puts("Startup and loader photos, owner text and loader instructions passed in Bubble and Classic styles");
  	if (!fails)
- 		puts("Ten Bubble styles and Classic Pink passed on both screen geometries");
+ 		puts("Eleven Bubble styles and Classic Pink passed on both screen geometries");
  }

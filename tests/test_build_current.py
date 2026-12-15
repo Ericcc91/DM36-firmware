@@ -54,6 +54,7 @@ class StandardReceiveTools(unittest.TestCase):
         *patches, sync_catalogs, make = [call.args for call in run.call_args_list]
         expected = ('weak-uhf-rx.patch', 'ui-bubble-palettes.patch', 'startup-cat.patch',
                     'tier3-control-replies.patch', 'night-shift-green.patch', 'ui-bubble-channels.patch',
+                    'ui-bubble-light-pink.patch',
                     'ysf-wiresx-reply.patch', 'ysf-wiresx-soft-rx.patch', 'update-cat.patch')
         if '--p25-phase2' in arguments:
             expected = ('p25-phase2.patch', 'p25-phase2-rx-acquisition.patch', 'p25-phase2-follow-clock.patch',
