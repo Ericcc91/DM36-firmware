@@ -1,0 +1,149 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index a0aecec..0b78325 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4857,6 +4857,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Retardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Formato de alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 8d52538..ef3959f 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4857,6 +4857,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Délai VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Format alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index a01835b..ad8859d 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4857,6 +4857,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Ritardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "Formato alias DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 1384ab9..1085be5 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4859,6 +4859,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "VOX 延时"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_TA_FORMAT"
++msgid "DMR alias format"
++msgstr "DMR 别名格式"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 39c25cc..64fbdf9 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9024,6 +9024,11 @@ static const tr_id_t n_dstar_tx_eq[] = { TRN(SET_VALUE_DSTAR_TONE_NORMAL, "Norma
+ 	TRN(SET_VALUE_DSTAR_TONE_LOW_CUT, "Low cut"), TRN(SET_VALUE_DSTAR_TONE_BRIGHT, "Bright"),
+ 	TRN(SET_VALUE_DSTAR_TONE_TREBLE, "Treble") };
+ #endif
++#if CONFIG_DMR_TALKER_ALIAS
++static const int16_t v_ta[] = { 0, 1, 2, 3 };
++static const tr_id_t n_ta[] = { TRX(TA_ASCII, "ASCII 7-bit"), TRX(TA_ISO8, "ISO 8-bit"),
++	TRX(TA_UTF8, "UTF-8"), TRX(TA_UTF16, "UTF-16BE") };
++#endif
+ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_REPLY_WINDOW, "Reply window"), NULL, UI_SET_REPLY_S, 0, 30, 1, " s"),
+ 	LIST(TRN(SET_LABEL_TX_TIMEOUT, "TX timeout"), "TOT", UI_SET_TOT_S, v_tot, n_tot),
+@@ -9062,6 +9067,9 @@ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_VOX_LEVEL, "VOX sensitivity"), "voice activation", UI_SET_VOX_LEVEL, 1, 10, 1, NULL),
+ 	NUMBER(TRN(SET_LABEL_VOX_TAIL, "VOX delay"), "voice hang time", UI_SET_VOX_TAIL_MS, 0, 5000, 100, " ms"),
+ #endif
++#if CONFIG_DMR_TALKER_ALIAS
++	LIST(TRN(SET_LABEL_TA_FORMAT, "DMR alias format"), "talker alias unicode", UI_SET_ALIAS_FORMAT, v_ta, n_ta),
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	LIST(TRN(SET_LABEL_DSTAR_TX_TONE, "D-STAR TX tone"), "microphone bass treble equalizer",
+ 		UI_SET_DSTAR_TX_EQ, v_dstar_tx_eq, n_dstar_tx_eq),
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 260d036..e54af99 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -513,6 +513,7 @@ typedef enum {
+ 	UI_SET_DSTAR_TX_EQ,
+ 	UI_SET_HOST_PORT,	// session-only Cable / Bluetooth transport; always Cable after restart
+ 	UI_SET_POS_YSF_CALLS,
++	UI_SET_ALIAS_FORMAT,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 51f077a..c9c9455 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -262,6 +262,11 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_MIC_GAIN:
+ 		settings_read(&st);
+ 		return st.mic_gain <= 10 ? st.mic_gain : 5;
++#if CONFIG_DMR_TALKER_ALIAS
++	case UI_SET_ALIAS_FORMAT:
++		settings_read(&st);
++		return settings_ta_format(&st);
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	case UI_SET_DSTAR_TX_EQ:
+ 		settings_read(&st);
+@@ -684,6 +689,16 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		settings_end(hal_millis());
+ 		return true;
+ #endif
++#if CONFIG_DMR_TALKER_ALIAS
++	case UI_SET_ALIAS_FORMAT:
++		if (value < 0 || value > 3)
++			return false;
++		st = settings_begin();
++		st->sound_flags = (uint8_t)((st->sound_flags & ~SETTINGS_TA_FORMAT_MASK) | ((value ^ 1) << 1));
++		settings_end(hal_millis());
++		radio_req_reload();
++		return true;
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	case UI_SET_DSTAR_TX_EQ:
+ 		if (value < 0 || value >= DSTAR_TX_EQ_COUNT)
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 0029d29..3683877 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1003,6 +1003,9 @@ static const flow_t flows[] = {
+ 	// Mic AGC on: Mic gain (the row above) shows "AGC", is dimmed and says why
+ 	{ "S mic AGC on", "", "ok 7 3 down down down down down ok", "set71=1 shows=AGC", 9, false },
+ 	{ "S mic gain while AGC is on", "ok 7 3 down down down down down ok", "up ok", "toast=Mic_AGC_sets set13=5", 2, false },
++#if CONFIG_DSTAR_TX_EQ && CONFIG_DMR_TALKER_ALIAS
++	{ "S DMR alias format", "", "ok 7 3 up up", "focus=DMR_alias_format", 5, false },
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	{ "S D-STAR tone defaults to Treble", "", "ok 7 3 up", "focus=D-STAR_TX_tone shows=Treble", 4, false },
+ 	{ "S D-STAR tone normal", "ok 7 3 up", "ok", "focus=D-STAR_TX_tone shows=Normal", 1, false },
