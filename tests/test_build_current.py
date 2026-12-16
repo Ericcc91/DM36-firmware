@@ -69,6 +69,10 @@ class StandardReceiveTools(unittest.TestCase):
                      'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch')
         expected += ('dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch',
                      'dm36-nxdn-selector.patch')
+        phase2 = '--p25-phase2' in arguments
+        self.assertEqual(prepare.call_args.kwargs['data_rx'], phase2)
+        if phase2:
+            expected += ('data-rx.patch',)
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
         self.assertEqual(sync_catalogs[0], 'python3')
