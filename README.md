@@ -7,6 +7,7 @@ Port experimental del firmware multimodo de **lyra XE1POC** para el **Baofeng DM
 - [Notas de compilación, revisión de placa y pruebas](docs/dm36.md).
 - [Bluetooth para datos y CPS; estado de audio y PTT](docs/dm36-bluetooth.md).
 - [Modo experimental P25 Phase 2 para canales P25T](docs/p25-phase2.md).
+- [RX de datos en P25 fase 2](docs/data-rx.md). ACARS, VDL2 beta y POCSAG en Herramientas → RX de datos. Solo recepción, pendiente de validación en radio.
 - [Avisos de licencia y créditos de RadioFoundry](integration/dm36).
 - [Documentación original del DM-32UV](https://github.com/donttellmeimcute/DM32-nxdn-p25).
 

@@ -178,7 +178,7 @@ def out(*args, cwd=None):
 	return subprocess.check_output([str(a) for a in args], cwd=cwd, text=True).strip()
 
 
-def prepare(tree, dstar=False, board='dm32'):
+def prepare(tree, dstar=False, board='dm32', data_rx=False):
 	if not (tree / '.git').exists():
 		tree.mkdir(parents=True, exist_ok=True)
 		if any(tree.iterdir()):
@@ -261,6 +261,8 @@ def prepare(tree, dstar=False, board='dm32'):
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-scope-waterfall.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'gps-list-mixed-rx.patch', cwd=tree)
 	shutil.copyfile(ROOT / 'experimental/sonde/imet.h', tree / 'core/aprs/imet.h')
+	if data_rx:
+		shutil.copyfile(ROOT / 'experimental/data-rx/data_rx.h', tree / 'core/radio/data_rx.h')
 	run('git', 'apply', '--binary', PATCH_DIR / 'imet-sonde-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue127-131-139-dmr.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue125-pin-migration.patch', cwd=tree)
@@ -403,6 +405,12 @@ def check_monitor_cw():
 		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
 		    ROOT / 'experimental/sonde/test_imet.c', '-lm', '-o', binary)
 		run(binary)
+	with tempfile.TemporaryDirectory(prefix='dm-data-rx-') as tmp:
+		binary = Path(tmp) / 'data-rx-test'
+		run(*shlex.split(os.environ.get('HOSTCC', 'cc')), '-std=c11',
+		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
+		    ROOT / 'experimental/data-rx/test_data_rx.c', '-lm', '-o', binary)
+		run(binary)
 
 
 def main():
@@ -461,7 +469,7 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
-	prepare(tree, dstar, args.board)
+	prepare(tree, dstar, args.board, data_rx=args.p25_phase2 and args.board == 'dm36')
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
@@ -512,6 +520,8 @@ def main():
 		order = 'dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch'
 		run('git', 'apply', '--binary', PATCH_DIR / order, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-nxdn-selector.patch', cwd=tree)
+	if args.p25_phase2 and args.board == 'dm36':
+		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
