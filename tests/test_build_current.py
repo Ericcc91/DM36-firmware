@@ -68,7 +68,9 @@ class StandardReceiveTools(unittest.TestCase):
         expected += ('my-radio-digital-identity.patch',
                      'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch')
         expected += ('dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch',
-                     'dm36-nxdn-selector.patch')
+                     'dm36-nxdn-selector.patch', 'wiresx-status-confirmation.patch')
+        if '--extended-fm' in arguments:
+            expected += ('extended-fm.patch',)
         phase2 = '--p25-phase2' in arguments
         self.assertEqual(prepare.call_args.kwargs['data_rx'], phase2)
         if phase2:
@@ -80,6 +82,11 @@ class StandardReceiveTools(unittest.TestCase):
         self.assertEqual(sync_catalogs[2], '--sync')
         self.assertEqual(make[0], 'make')
         return run.call_args.args, prepare.call_args.args
+
+    def test_extended_fm_uses_distinct_output(self):
+        command, _ = self.build_command('--extended-fm', dstar=True)
+        self.assertIn('BUILD=build/dm36-ext-fm', command)
+        self.assertIn('GITVERSION=eeb1b0ef-xfm', command)
 
     def test_every_standard_preset_has_frequency_scan_and_morse(self):
         for variant in build_current.RELEASE_VARIANTS:
