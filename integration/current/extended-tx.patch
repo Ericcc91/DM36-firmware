@@ -1,0 +1,190 @@
+diff --git a/boards/dm32/board_fields.h b/boards/dm32/board_fields.h
+index a14dd8c..3b146e0 100644
+--- a/boards/dm32/board_fields.h
++++ b/boards/dm32/board_fields.h
+@@ -9,4 +9,7 @@
+ 	.bands = bands,
+ 	.band_count = sizeof(bands) / sizeof(bands[0]),
++#ifdef BOARD_EXTENDED_TX_BAND
++	.extended_tx_band = &bands[BOARD_EXTENDED_TX_BAND],
++#endif
+ #ifdef BOARD_MANUAL_TX_BAND
+ 	.manual_fm_tx_band = &bands[BOARD_MANUAL_TX_BAND],
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 32ddd51..8894904 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -635,5 +635,5 @@ static bool rx_am_vfo_ok(uint32_t hz)
+ {
+ 	// Both locked variants implement AM. Keep the existing front-end and bench limits.
+-	return !rf_unlocked && board_in_band(hz, true) && !board_manual_fm_tx_only(hz);
++	return !rf_unlocked && board_in_band(hz, true) && !board_extended_tx(hz);
+ }
+ #endif
+@@ -655,5 +655,5 @@ static volatile uint16_t drive_override;
+ static uint16_t level_drive(uint32_t hz, uint8_t level)
+ {
+-	if (board_manual_fm_tx_only(hz)) {
++	if (board_extended_tx(hz)) {
+ 		// Use the lowest setting at the nearest rated point on the selected PA path.
+ 		uint32_t edge = hz >= UHF_FROM_HZ ? 400000000u : TX_BENCH_VHF_CAL_HZ;
+@@ -687,10 +687,10 @@ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+ 		return false;
+ #endif
+-	bool bench = board_manual_fm_tx_only(hz);
++	bool bench = board_extended_tx(hz);
+ 	if (!board_in_band(hz, true) || rf_unlocked || (BOARD_FACTORY_CAL_REQUIRED && !bf_cal_valid())) {
+ 		return false;
+ 	}
+ 	if (bench) {
+-		if (mode != RADIO_MODE_FM || !bf_cal_valid()) {
++		if (!bf_cal_valid()) {
+ 			return false;
+ 		}
+@@ -705,5 +705,16 @@ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+ #if CONFIG_DMR
+ 	if (mode == RADIO_MODE_DMR) {
++		// Check the uplink before arming the burst task, never delay a timed burst.
++		if (bench) {
++			fd6818_set_freq(&fd, synth_hz(hz));
++			bool locked = fd6818_pll_locked(&fd, RF_LOCK_MS);
++			if (have_rx)
++				fd6818_set_freq(&fd, synth_hz(rx_hz));
++			if (!locked)
++				return false;
++		}
+ 		keyup_plan(hz);
++		if (bench && ku.boost > tx_drive)
++			ku.boost = tx_drive;
+ 	}
+ #endif
+diff --git a/boards/dm36/bands.h b/boards/dm36/bands.h
+index 066e9e3..1651f3a 100644
+--- a/boards/dm36/bands.h
++++ b/boards/dm36/bands.h
+@@ -23,7 +23,7 @@ static const band_t bands[] = {
+ 	[BCAST_BAND] = { CONFIG_FM ? LOW_FM_MAX_HZ + 1u : 65000000u, 108000000, false },
+ #endif
+-// Experimental manual FM only. Keep the optional RX extension last.
+-#define BOARD_MANUAL_TX_BAND (BCAST_BAND + CONFIG_BCAST_FM)
+-	[BOARD_MANUAL_TX_BAND] = { 200000000, 350000000, true },
++// Experimental multimode band. Keep the optional RX extension last.
++#define BOARD_EXTENDED_TX_BAND (BCAST_BAND + CONFIG_BCAST_FM)
++	[BOARD_EXTENDED_TX_BAND] = { 200000000, 350000000, true },
+ #if CONFIG_RX_EXT
+ 	{ 16000000, CONFIG_FM ? LOW_FM_MIN_HZ - 1u : 65000000u, false },
+diff --git a/boards/dm36/tests/txBandsTest.c b/boards/dm36/tests/txBandsTest.c
+index c626bda..f9e64e0 100644
+--- a/boards/dm36/tests/txBandsTest.c
++++ b/boards/dm36/tests/txBandsTest.c
+@@ -24,8 +24,8 @@ const board_t board = {
+ 	.bands = bands, .band_count = sizeof bands / sizeof bands[0],
+ 	.nfm_rx_band = &bands[BOARD_NFM_BAND], .bcast_rx_band = &bands[BCAST_BAND],
+-	.manual_fm_tx_band = &bands[BOARD_MANUAL_TX_BAND],
++	.extended_tx_band = &bands[BOARD_EXTENDED_TX_BAND],
+ 	.rx_ext_count = 3, .rx_ext_on = &rx_ext_on,
+ };
+-// Keep the rated bands distinct from the manual FM exception.
++// Keep the rated bands distinct from the extended band.
+ static bool rated(uint32_t hz)
+ {
+@@ -36,5 +36,5 @@ static bool allowed(uint32_t hz)
+ {
+ 	bool extended = hz >= 200000000u && hz <= 350000000u;
+-	assert(board_manual_fm_tx_only(hz) == extended);
++	assert(board_extended_tx(hz) == extended && !board_manual_fm_tx_only(hz));
+ 	return rated(hz) || extended;
+ }
+@@ -60,5 +60,5 @@ int main(void)
+ 		assert(!board_in_band(1120000001u, false));
+ 		for (unsigned i = 0; i < board.band_count; i++) {
+-			assert(bands[i].tx == (i == BOARD_MANUAL_TX_BAND || rated(bands[i].lo_hz / 2 + bands[i].hi_hz / 2)));	// an edge can be shared
++			assert(bands[i].tx == (i == BOARD_EXTENDED_TX_BAND || rated(bands[i].lo_hz / 2 + bands[i].hi_hz / 2)));	// an edge can be shared
+ 			const uint32_t edge[] = { bands[i].lo_hz - 1, bands[i].lo_hz, bands[i].hi_hz, bands[i].hi_hz + 1 };
+ 			for (unsigned j = 0; j < sizeof edge / sizeof edge[0]; j++) {
+diff --git a/hal/board.h b/hal/board.h
+index 6ab1fa6..6c798ba 100644
+--- a/hal/board.h
++++ b/hal/board.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The board descriptor: everything the core may know about the radio it runs on.
+ // Core code reads this at run time; it never tests a radio define.
+@@ -78,4 +79,5 @@ typedef struct {
+ 	uint8_t rx_ext_count;
+ 	bool *rx_ext_on;
++	const band_t *extended_tx_band; // optional multimode band with reduced PA drive
+ 	const band_t *manual_fm_tx_band; // optional band where only manual FM PTT may transmit
+ 	uint8_t power_count;
+@@ -200,4 +202,10 @@ static inline bool board_nfm_rx_only(uint32_t hz)
+ }
+ 
++static inline bool board_extended_tx(uint32_t hz)
++{
++	const band_t *band = board.extended_tx_band;
++	return band != NULL && hz >= band->lo_hz && hz <= band->hi_hz;
++}
++
+ static inline bool board_manual_fm_tx_only(uint32_t hz)
+ {
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index c886108..13da484 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -112,5 +112,5 @@ static bool r_rx_am(uint32_t hz, radio_bw_t bw)
+ static bool r_rx_am_vfo_ok(uint32_t hz)
+ {
+-	return !hw.am_unsupported && board_in_band(hz, true) && !board_manual_fm_tx_only(hz);
++	return !hw.am_unsupported && board_in_band(hz, true) && !board_extended_tx(hz);
+ }
+ static bool r_tx(uint32_t hz, radio_bw_t bw, uint8_t p, const subtone_t *t)
+@@ -199,5 +199,5 @@ const board_t board = {
+ 	.rx_ext_on = &extended_rx,
+ 	.nfm_rx_band = &bands[4],
+-	.manual_fm_tx_band = &bands[5],
++	.extended_tx_band = &bands[5],
+ 	.bcast_rx_band = &bands[3],
+ 	.bcast = &fake_bcast,
+@@ -1207,5 +1207,6 @@ static void test_bench_tx_band(void)
+ 	for (uint32_t hz = 200000000u; hz <= 350000000u; hz += 12500u) {
+ 		CHECK(board_in_band(hz, false) && board_in_band(hz, true));
+-		CHECK(board_manual_fm_tx_only(hz) && !radio_sm_hotspot_freq_ok(hz, hz));
++		CHECK(board_extended_tx(hz) && !board_manual_fm_tx_only(hz));
++		CHECK(radio_sm_hotspot_freq_ok(hz, hz));
+ 	}
+ 
+@@ -1221,7 +1222,10 @@ static void test_bench_tx_band(void)
+ 	CHECK(sm.view.ch.mode == RADIO_MODE_DMR);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_MODE && hw.tx_calls == 1);
++	run(100);
++	CHECK(sm.view.state != RS_TX_DENIED && sim.tx_begins > 0);
++	CHECK(hw.tx_calls == 2 && hw.tx_hz == 227500000);
+ 	ptt(false);
+ 
++	run(1500);	// Let the digital call finish its hang time before switching back to FM.
+ 	req(RREQ_MODE, RADIO_MODE_FM);
+ 	req(RREQ_VFO_SET, 200000000);
+@@ -1229,5 +1233,5 @@ static void test_bench_tx_band(void)
+ 	CHECK(hw.rx_hz == 200000000);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 200000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 200000000);
+ 	ptt(false);
+ 
+@@ -1236,5 +1240,5 @@ static void test_bench_tx_band(void)
+ 	run(100);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 350000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 4 && hw.tx_hz == 350000000);
+ 	ptt(false);
+ 
+@@ -1243,5 +1247,5 @@ static void test_bench_tx_band(void)
+ 	CHECK(hw.rx_hz == 350012500);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 3);
++	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 4);
+ 	ptt(false);
+ }

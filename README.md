@@ -124,6 +124,12 @@ PC Loader después de instalar esta versión. El cargador de fábrica queda inta
 
 ### FM fuera de banda nominal en la imagen experimental
 
+Para transmitir en **todos los modos disponibles** en 200–350 MHz, usa
+`python3 tools/build_current.py --board dm36 --extended-tx`. La imagen **-xtx** permite FM, DMR, P25, NXDN,
+YSF, M17 y D-STAR en el VFO y en memorias con TX autorizado. Conserva los límites de
+excitación del amplificador durante las ráfagas digitales. Los canales de solo recepción,
+AM y AUTO siguen sin transmitir. Esta opción es experimental y requiere validación de RF en banco.
+
 La opción `python3 tools/build_current.py --board dm36 --extended-fm` genera una imagen separada con el sufijo
 `-xfm`. Habilita 200–350 MHz para recepción y PTT manual en FM estrecha (12,5 kHz), incluso con
 **RX past bands** desactivado. Elige FM en el VFO o una memoria autorizada para TX. Se conservan los bloqueos
