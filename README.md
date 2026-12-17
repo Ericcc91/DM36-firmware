@@ -122,6 +122,19 @@ los temas junto con el estado de conexión y la indicación para salir. La panta
 la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
 PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
 
+### FM fuera de banda nominal en la imagen experimental
+
+La opción `python3 tools/build_current.py --board dm36 --extended-fm` genera una imagen separada con el sufijo
+`-xfm`. Habilita 200–350 MHz para recepción y PTT manual en FM estrecha (12,5 kHz), incluso con
+**RX past bands** desactivado. Elige FM en el VFO o una memoria autorizada para TX. Se conservan los bloqueos
+de los canales de solo recepción, de los modos digitales y del hotspot en ese intervalo. La compilación
+normal conserva sus límites anteriores.
+
+El equipo requiere datos de calibración válidos y limita la excitación del amplificador. La potencia indicada
+en pantalla no es una medida de salida en este intervalo. La sensibilidad, la potencia y las emisiones
+espurias están pendientes de medición. Verifica el equipo en banco con carga de 50 Ω y analizador antes
+de usar una antena. Transmite únicamente en las frecuencias y condiciones autorizadas.
+
 ## WIRES-X
 
 En un canal o VFO YSF, abre **Menú rápido › 9 WX › Buscar nodo**. Usa **Conectar por ID** con los cinco dígitos
@@ -134,8 +147,12 @@ Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la 
 El receptor vuelve a decodificar los bloques dañados usando el nivel de cada símbolo y conserva
 las comprobaciones de CRC. Esta segunda pasada se realiza en recepción, sin volver a transmitir.
 
-Cada comando se envía una sola vez. El radio da al nodo unos 600 ms adicionales para sincronizarse y espera
-la respuesta hasta seis segundos después de terminar la transmisión. Si aparece **Desconectado** junto con el
+El equipo envía la orden de conectar o desconectar una vez. Acepta el acuse del nodo o un informe
+de estado que confirme la sala solicitada o la desconexión. Si a los seis segundos de terminar la transmisión
+falta la confirmación y el equipo sigue libre en la misma frecuencia, envía una sola consulta **Buscar nodo**.
+**Sin respuesta** significa que el equipo no pudo confirmar el resultado. El nodo puede haber aplicado la orden.
+
+Si aparece **Desconectado** junto con el
 nombre del nodo, la consulta tuvo éxito y el nodo está libre. Si aparece **Sin respuesta**, verifica el indicativo
 YSF, las frecuencias y la desviación del nodo. El DG-ID de recepción 00 acepta respuestas de cualquier DG-ID.
 La interoperabilidad con nodos físicos sigue pendiente de prueba.

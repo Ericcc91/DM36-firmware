@@ -1,0 +1,139 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 22d3800..32ddd51 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -656,5 +656,7 @@ static uint16_t level_drive(uint32_t hz, uint8_t level)
+ {
+ 	if (board_manual_fm_tx_only(hz)) {
+-		uint16_t drive = bf_cal_power_level(TX_BENCH_VHF_CAL_HZ, 0);
++		// Use the lowest setting at the nearest rated point on the selected PA path.
++		uint32_t edge = hz >= UHF_FROM_HZ ? 400000000u : TX_BENCH_VHF_CAL_HZ;
++		uint16_t drive = bf_cal_power_level(edge, 0);
+ 		return drive < TX_BENCH_DAC_MAX ? drive : TX_BENCH_DAC_MAX;
+ 	}
+diff --git a/boards/dm36/bands.h b/boards/dm36/bands.h
+index 6eca6c0..066e9e3 100644
+--- a/boards/dm36/bands.h
++++ b/boards/dm36/bands.h
+@@ -23,4 +23,7 @@ static const band_t bands[] = {
+ 	[BCAST_BAND] = { CONFIG_FM ? LOW_FM_MAX_HZ + 1u : 65000000u, 108000000, false },
+ #endif
++// Experimental manual FM only. Keep the optional RX extension last.
++#define BOARD_MANUAL_TX_BAND (BCAST_BAND + CONFIG_BCAST_FM)
++	[BOARD_MANUAL_TX_BAND] = { 200000000, 350000000, true },
+ #if CONFIG_RX_EXT
+ 	{ 16000000, CONFIG_FM ? LOW_FM_MIN_HZ - 1u : 65000000u, false },
+diff --git a/boards/dm36/tests/txBandsTest.c b/boards/dm36/tests/txBandsTest.c
+index 720d795..c626bda 100644
+--- a/boards/dm36/tests/txBandsTest.c
++++ b/boards/dm36/tests/txBandsTest.c
+@@ -24,7 +24,8 @@ const board_t board = {
+ 	.bands = bands, .band_count = sizeof bands / sizeof bands[0],
+ 	.nfm_rx_band = &bands[BOARD_NFM_BAND], .bcast_rx_band = &bands[BCAST_BAND],
++	.manual_fm_tx_band = &bands[BOARD_MANUAL_TX_BAND],
+ 	.rx_ext_count = 3, .rx_ext_on = &rx_ext_on,
+ };
+-// Transmit only inside the two rated bands (hardware-dm36.md 8), edges included; never in the receive-only bands
++// Keep the rated bands distinct from the manual FM exception.
+ static bool rated(uint32_t hz)
+ {
+@@ -32,4 +33,11 @@ static bool rated(uint32_t hz)
+ }
+ 
++static bool allowed(uint32_t hz)
++{
++	bool extended = hz >= 200000000u && hz <= 350000000u;
++	assert(board_manual_fm_tx_only(hz) == extended);
++	return rated(hz) || extended;
++}
++
+ int main(void)
+ {
+@@ -52,9 +60,9 @@ int main(void)
+ 		assert(!board_in_band(1120000001u, false));
+ 		for (unsigned i = 0; i < board.band_count; i++) {
+-			assert(bands[i].tx == rated(bands[i].lo_hz / 2 + bands[i].hi_hz / 2));	// an edge can be shared
++			assert(bands[i].tx == (i == BOARD_MANUAL_TX_BAND || rated(bands[i].lo_hz / 2 + bands[i].hi_hz / 2)));	// an edge can be shared
+ 			const uint32_t edge[] = { bands[i].lo_hz - 1, bands[i].lo_hz, bands[i].hi_hz, bands[i].hi_hz + 1 };
+ 			for (unsigned j = 0; j < sizeof edge / sizeof edge[0]; j++) {
+-				assert(board_in_band(edge[j], true) == rated(edge[j]));
+-				assert((board_tx_band(edge[j]) >= 0) == rated(edge[j]));
++				assert(board_in_band(edge[j], true) == allowed(edge[j]));
++				assert((board_tx_band(edge[j]) >= 0) == allowed(edge[j]));
+ 				checks += 2;
+ 			}
+@@ -65,6 +73,6 @@ int main(void)
+ 		for (long i = 0; i < fuzz_iters(10000); i++) {
+ 			uint32_t hz = fuzz_next(&f);
+-			assert(board_in_band(hz, true) == rated(hz));
+-			assert((board_tx_band(hz) >= 0) == rated(hz));
++			assert(board_in_band(hz, true) == allowed(hz));
++			assert((board_tx_band(hz) >= 0) == allowed(hz));
+ 			checks += 2;
+ 		}
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 4b90032..c886108 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -184,5 +184,5 @@ static const band_t bands[] = {
+ 	{ 88000001, 108000000, false },
+ 	{ 66000000, 88000000, false },
+-	{ 220000000, 230000000, true },
++	{ 200000000, 350000000, true },
+ 	{ 240000000, 270000000, false },
+ 	{ 174000000, 400000000, false },
+@@ -1194,8 +1194,8 @@ static void test_satcom_memory(void)
+ 	CHECK(sm.view.channel_number == 4 && hw.rx_hz == 255550000);
+ 	CHECK(board_in_band(240000000, false) && board_in_band(270000000, false));
+-	CHECK(!board_in_band(239999990, false) && !board_in_band(270000010, false));
+-	CHECK(!board_in_band(255550000, true));
++	CHECK(board_in_band(239999990, false) && board_in_band(270000010, false));
++	CHECK(board_in_band(255550000, true));
+ 	board_rx_ext_set(true);
+-	CHECK(board_in_band(270000010, false) && !board_in_band(255550000, true));
++	CHECK(board_in_band(270000010, false) && board_in_band(255550000, true));
+ }
+ 
+@@ -1203,7 +1203,10 @@ static void test_bench_tx_band(void)
+ {
+ 	start();
+-	CHECK(!board_in_band(219999999, true) && board_in_band(220000000, true));
+-	CHECK(board_in_band(230000000, true) && !board_in_band(230000001, true));
+-	CHECK(!radio_sm_hotspot_freq_ok(227500000, 227500000));
++	CHECK(!board_in_band(199999999, true) && board_in_band(200000000, true));
++	CHECK(board_in_band(350000000, true) && !board_in_band(350000001, true));
++	for (uint32_t hz = 200000000u; hz <= 350000000u; hz += 12500u) {
++		CHECK(board_in_band(hz, false) && board_in_band(hz, true));
++		CHECK(board_manual_fm_tx_only(hz) && !radio_sm_hotspot_freq_ok(hz, hz));
++	}
+ 
+ 	req(RREQ_VFO_SET, 227500000);
+@@ -1222,21 +1225,21 @@ static void test_bench_tx_band(void)
+ 
+ 	req(RREQ_MODE, RADIO_MODE_FM);
+-	req(RREQ_VFO_SET, 220000000);
++	req(RREQ_VFO_SET, 200000000);
+ 	run(100);
+-	CHECK(hw.rx_hz == 220000000);
++	CHECK(hw.rx_hz == 200000000);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 220000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 200000000);
+ 	ptt(false);
+ 
+-	chans[3].rx_hz = chans[3].tx_hz = 230000000;
++	chans[3].rx_hz = chans[3].tx_hz = 350000000;
+ 	req(RREQ_ZONE_POS, 2);
+ 	run(100);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 230000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 350000000);
+ 	ptt(false);
+ 
+-	req(RREQ_VFO_SET, 230012500);
++	req(RREQ_VFO_SET, 350012500);
+ 	run(100);
+-	CHECK(hw.rx_hz == 230012500);
++	CHECK(hw.rx_hz == 350012500);
+ 	ptt(true);
+ 	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 3);

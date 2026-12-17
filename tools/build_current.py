@@ -436,11 +436,15 @@ def main():
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
 	                help='measured per-board RF profiles for Phase 2 transmit')
+	ap.add_argument('--extended-fm', action='store_true',
+	                help='experimental manual narrow FM, 200-350 MHz, in a separate build directory')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if args.extended_fm and args.board != 'dm36':
+		ap.error('--extended-fm requires --board dm36')
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
 	if args.p25_phase2 and 'p25' in args.without:
@@ -520,6 +524,9 @@ def main():
 		order = 'dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch'
 		run('git', 'apply', '--binary', PATCH_DIR / order, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-nxdn-selector.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	if args.extended_fm:
+		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.p25_phase2 and args.board == 'dm36':
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
@@ -538,6 +545,11 @@ def main():
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
+	extended_options = ()
+	if args.extended_fm:
+		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
+		extended_options = (f'BUILD=build/dm36{variant_suffix}-ext-fm',)
+		version = version[:11] + '-xfm'
 	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options or args.p25_phase2
 	preset = 'custom' if custom else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
@@ -548,7 +560,7 @@ def main():
 	                (key in DEFAULT_RECEIVE_TOOLS and key not in disabled) else 'n'
 	                for key, name in EXPERIMENTAL_MODULES.items()})
 	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
-	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
+	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *extended_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
 
 

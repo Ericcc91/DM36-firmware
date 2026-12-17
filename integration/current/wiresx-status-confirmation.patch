@@ -1,0 +1,227 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 7095105..e40236b 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7864,6 +7864,13 @@ static void air_tick(radio_sm_t *sm, uint32_t now_ms)
+ 
+ #if CONFIG_YSF
+-	if (o == &radio_ysf_air)
+-		radio_ysf_wx_tick(now_ms);
++	if (o == &radio_ysf_air && radio_ysf_wx_tick(now_ms, sm->view.ch.tx_hz) &&
++	    sm->view.ch.mode == RADIO_MODE_YSF && sm->view.state == RS_IDLE &&
++	    !sm->hotspot && !sm->ptt && !sm->standby && !sm->power_off_req && !sm->air_tx &&
++	    !sm->view.scan && !dual_running(sm) && !BENCH_HELD(sm) &&
++	    tx_check(sm) == TXDENY_NONE && radio_ysf_wx_verify(now_ms)) {
++		air_key(sm, now_ms, sm->view.ch.tx_hz);
++		if (sm->view.state != RS_TX)
++			radio_ysf_wx_refused();
++	}
+ #endif
+ 
+@@ -11872,5 +11879,5 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		    sm->view.state != RS_IDLE || sm->view.scan || dual_running(sm) ||
+ 		    tx_check(sm) != TXDENY_NONE ||
+-		    !radio_ysf_wx_stage((uint8_t)req->arg, (uint32_t)req->arg >> 8, now_ms)) {
++		    !radio_ysf_wx_stage((uint8_t)req->arg, (uint32_t)req->arg >> 8, now_ms, sm->view.ch.tx_hz)) {
+ 			if (sm->view.ysf.wx_state != RADIO_WX_WAITING)
+ 				radio_ysf_wx_refused();
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 22da138..a631b5b 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -53,5 +53,5 @@ static struct {
+ 	uint8_t progress;  // provider to radio task: total in upper nibble, contiguous FN in lower
+ 	ysf_wx_reply_t reply;
+-	uint32_t room, started_ms;
++	uint32_t room, started_ms, verify_hz;
+ 	uint8_t unit[YSF_WX_UNIT], sequence, command, expected;
+ 	// The RX provider fills reply while ready is false. The radio task
+@@ -383,5 +383,12 @@ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	else if (h->ft >= 2 && !__atomic_load_n(&wx.progress, __ATOMIC_RELAXED))
+ 		__atomic_store_n(&wx.progress, (uint8_t)(h->ft << 4), __ATOMIC_RELAXED);
+-	if (valid && wx.reply.command == (expected == YSF_WX_DX ? YSF_WX_DX : YSF_WX_LINK))
++	// A node may return its DX status instead of a connect/disconnect ACK.
++	// Publish only confirmations consistent with the outstanding operation.
++	if (!valid)
++		return;
++	bool match = expected == YSF_WX_LINK ? wx.reply.status == YSF_WX_LINKED && wx.reply.room == wx.room :
++		     expected == YSF_WX_UNLINK && wx.reply.status == YSF_WX_UNLINKED;
++	if (expected == YSF_WX_DX ? wx.reply.command == YSF_WX_DX :
++	    match || (wx.reply.command == YSF_WX_LINK && wx.reply.status <= YSF_WX_BUSY))
+ 		__atomic_store_n(&wx.ready, true, __ATOMIC_RELEASE);
+ }
+@@ -395,5 +402,5 @@ static void wx_reset(void)
+ }
+ 
+-bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms)
++bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms, uint32_t tx_hz)
+ {
+ 	if (wx.view.state == RADIO_WX_WAITING || !eng ||
+@@ -402,5 +409,6 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms)
+ 	    !ysf_wx_request(command, room, wx.sequence, wx.unit))
+ 		return false;
+-	wx.sequence++;
++	wx.sequence = (uint8_t)(wx.unit[0] + 1u);
++	wx.verify_hz = command == YSF_WX_DX ? 0 : tx_hz;
+ 	wx.command = command;
+ 	wx.room = room;
+@@ -428,12 +436,12 @@ void radio_ysf_wx_refused(void)
+ }
+ 
+-void radio_ysf_wx_tick(uint32_t now_ms)
++bool radio_ysf_wx_tick(uint32_t now_ms, uint32_t tx_hz)
+ {
+ 	if (wx.view.state != RADIO_WX_WAITING)
+-		return;
++		return false;
+ 	// air_tick calls us through the final TX tick, just before TX clear.
+ 	if (wx.transmitting) {
+ 		wx.started_ms = now_ms;
+-		return;
++		return false;
+ 	}
+ 	if (__atomic_load_n(&wx.ready, __ATOMIC_ACQUIRE)) {
+@@ -443,15 +451,10 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 			[YSF_WX_LINKED] = RADIO_WX_LINKED,
+ 		};
+-		uint8_t command = __atomic_load_n(&wx.expected, __ATOMIC_ACQUIRE);
+-		uint8_t status = wx.reply.status;
+-		if (status != YSF_WX_LINKED ||
+-		    (command != YSF_WX_UNLINK && (command != YSF_WX_LINK || wx.room == wx.reply.room))) {
+-			memcpy(wx.view.node, wx.reply.node, sizeof(wx.view.node));
+-			memcpy(wx.view.name, wx.reply.name, sizeof(wx.view.name));
+-			wx.view.node_id = wx.reply.node_id;
+-			wx.view.room = wx.reply.room;
+-			wx.view.state = states[status];
+-			__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+-		}
++		memcpy(wx.view.node, wx.reply.node, sizeof(wx.view.node));
++		memcpy(wx.view.name, wx.reply.name, sizeof(wx.view.name));
++		wx.view.node_id = wx.reply.node_id;
++		wx.view.room = wx.reply.room;
++		wx.view.state = states[wx.reply.status];
++		__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+ 	}
+@@ -465,5 +468,19 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 		}
+ 		wx.view.state = RADIO_WX_TIMEOUT;
++		return tx_hz && wx.verify_hz == tx_hz;
+ 	}
++	return false;
++}
++
++bool radio_ysf_wx_verify(uint32_t now_ms)
++{
++	// Send only Find node. Retain the original match criteria and never
++	// re-arm verification, even if this status request also goes unanswered.
++	uint8_t original = wx.command;
++	if (wx.view.state != RADIO_WX_TIMEOUT || !wx.verify_hz ||
++	    !radio_ysf_wx_stage(YSF_WX_DX, wx.room, now_ms, 0))
++		return false;
++	wx.command = original;
++	return true;
+ }
+ 
+@@ -844,4 +861,5 @@ static bool ysf_tx_prepare(void)
+ 		return wx.transmitting;
+ 	}
++	wx.verify_hz = 0;	// operator took PTT, cancel any pending automatic inquiry
+ 	if (__atomic_load_n(&voice_path, __ATOMIC_ACQUIRE) != configured_path() &&
+ 	    __atomic_load_n(&rx_request, __ATOMIC_ACQUIRE) == YSF_PATH_NONE)
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index f9772c7..646422c 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -128,8 +128,10 @@ void radio_ysf_monitor(bool on);
+ bool radio_ysf_poll(radio_ysf_view_t *v);
+ 
+-bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms);
++bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms, uint32_t tx_hz);
+ bool radio_ysf_wx_transmitting(void);
+ void radio_ysf_wx_refused(void);
+-void radio_ysf_wx_tick(uint32_t now_ms);
++// True only once, when a silent room change needs a separate status query.
++bool radio_ysf_wx_tick(uint32_t now_ms, uint32_t tx_hz);
++bool radio_ysf_wx_verify(uint32_t now_ms);
+ void radio_ysf_wx_snapshot(radio_ysf_wx_view_t *out);	// radio task
+ 
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index 549c157..6acaa65 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -37,4 +37,10 @@ bool ysf_wx_request(uint8_t command, uint32_t room, uint8_t serial, uint8_t out[
+ 	out[end] = WX_ETX;
+ 	out[end + 1] = checksum(out, end + 1);
++	// Some gateways find ETX by scanning backward. A checksum equal to ETX
++	// hides the real end marker. Advancing the serial also adds one to the sum.
++	if (out[end + 1] == WX_ETX) {
++		out[0]++;
++		out[end + 1]++;
++	}
+ 	return true;
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index d8685ff..17c6f30 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -12986,4 +12986,39 @@ static void test_ysf_wiresx(void)
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.room == 0);
++	// A gateway can answer room changes with DX status, or send nothing until asked for status.
++	int sent = hw.tx_calls;
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 32453, hz));
++	run(1500);
++	wx_reply_on_air(0x51, '2', 0, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x51, '3', 0, 0);
++	run(8000);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 32453 && hw.tx_calls == sent + 1);
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(9000);
++	CHECK(!hw.keyed && hw.tx_calls == sent + 3 && sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x51, '3', 0, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x51, '2', 0, 0);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_UNLINKED && !wx.room);
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 32453, hz));
++	run(9000);
++	wx_reply_on_air(0x51, '3', 0, 0);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 32453 && hw.tx_calls == sent + 5);
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 14, hz));
++	run(1500);
++	wx_reply_on_air(0x51, '3', 0, 0);
++	run(20000);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.room && hw.tx_calls == sent + 7 && !hw.keyed);
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(1500);
++	sm.set.tx_inhibit = true;
++	run(9000);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_TIMEOUT && hw.tx_calls == sent + 8 && !hw.keyed);
++	sm.set.tx_inhibit = false;
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	// A slow reply is still within six seconds of returning to RX.
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 020f4c3..8692feb 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -636,4 +636,15 @@ static void testWiresX(void)
+ 	static const uint8_t expected[] = { 1, 0x5d, 0x23, 0x5f, ' ', '1', '2', '3', '4', '5', 3, 2 };
+ 	uint8_t command[YSF_WX_UNIT];
++	for (unsigned op = YSF_WX_DX; op <= YSF_WX_UNLINK; op++) {
++		for (unsigned seq = 0; seq < 256; seq++) {
++			unsigned end = op == YSF_WX_LINK ? 10 : 4;
++			uint8_t sum = 0;
++			bool ok = ysf_wx_request(op, 32453, (uint8_t)seq, command);
++			for (unsigned j = 0; j <= end; j++)
++				sum += command[j];
++			CHECK(ok && command[end] == 3 && sum == command[end + 1] && sum != 3,
++			      "unambiguous WIRES-X checksum, command %u serial %u", op, seq);
++		}
++	}
+ 	CHECK(ysf_wx_request(YSF_WX_LINK, 12345, 1, command) &&
+ 	      memcmp(command, expected, sizeof(expected)) == 0, "WIRES-X known connect packet");
