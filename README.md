@@ -146,6 +146,16 @@ de usar una antena. Transmite únicamente en las frecuencias y condiciones autor
 En un canal o VFO YSF, abre **Menú rápido › 9 WX › Buscar nodo**. Usa **Conectar por ID** con los cinco dígitos
 de la sala o **Desconectar** para cerrar el enlace. El nodo tiene que admitir WIRES-X por radio.
 
+**Salas** pide al nodo una página de hasta 20 salas. **Buscar salas** permite escribir hasta 16 caracteres
+del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
+sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
+
+**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
+el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
+incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
+por radio de la versión aportada, y a **Jeff Gustafson** por la implementación de referencia del directorio.
+
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
 Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la suma de verificación.

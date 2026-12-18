@@ -528,6 +528,9 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / order, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-nxdn-selector.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	if args.board == 'dm36':
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm36-ysf-budget.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:

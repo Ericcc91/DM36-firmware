@@ -1,0 +1,28 @@
+diff --git a/boards/dm36/config.mk b/boards/dm36/config.mk
+index 1e23b4f..dbea680 100644
+--- a/boards/dm36/config.mk
++++ b/boards/dm36/config.mk
+@@ -25,2 +25,9 @@ CONFIG_CW ?= y
+ 
+ include boards/dm32/config.mk
++
++# The directory buffer needs the headroom of the optimized YSF images.
++# Keep the system calls referenced by newlib outside link-time optimization.
++ifneq ($(strip $(VARIANT)),dmr-fm)
++LTO ?= 1
++LTO_EXCLUDE ?= platform/hrc7000/syscalls.c
++endif
+diff --git a/boards/dm36/freertos_board.h b/boards/dm36/freertos_board.h
+index c110205..0d9d863 100644
+--- a/boards/dm36/freertos_board.h
++++ b/boards/dm36/freertos_board.h
+@@ -7,5 +7,8 @@
+ // Keep the shared full build's RTOS budget minus the 1536-byte GPS task.
+ #if CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
+-#define configTOTAL_HEAP_SIZE (31 * 1024)
++// Preserve the RTOS heap margin when optimizing the full YSF image.
++#define START_TASK_STACK 736
++#define RADIO_TASK_STACK 912
++#define configTOTAL_HEAP_SIZE (31 * 1024 + 4 * ((START_TASK_STACK - 640) + (RADIO_TASK_STACK - 768)))
+ #else
+ // Smaller mode sets reach different code paths after LTO and can need larger stack frames.
