@@ -69,22 +69,6 @@ index 4e6f8ec..f3d828f 100644
  
  static settings_t live;			// under the quick lock
  static settings_t saved;		// what the newest record holds (or the defaults)
-diff --git a/core/settings/settings.h b/core/settings/settings.h
-index 6e7feb3..e4c6fe2 100644
---- a/core/settings/settings.h
-+++ b/core/settings/settings.h
-@@ -275,6 +275,11 @@ typedef struct {
- 	uint8_t dstar_dprs;	// opt-in position on D-STAR PTT
- 	int8_t p25_tx_offset_steps;	// signed 50 Hz steps, zero on older settings
- 	uint8_t dstar_tx_eq;	// 0 Treble, 1 Low cut, 2 Bright, 3 Normal (dstar/tx_eq.h)
-+	// W2WFP screen styles (RadioWorks, MIT; CONFIG_W2_STYLES). Appended: an older record reads 0 = Standard, Bright/Dark
-+	// as the theme byte says, no extras
-+	uint8_t w2_style;		// 0 Standard, 1 Tactical, 2 Modern (UI_W2_STYLE_*)
-+	uint8_t w2_extras;		// bit 0 Modern's LAST line, 1 its protocol line
-+	uint8_t w2_reserved[2];
- } settings_t;
- 
- // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
 diff --git a/core/ui/gfx.c b/core/ui/gfx.c
 index 1362d34..5febf78 100644
 --- a/core/ui/gfx.c
@@ -279,7 +263,7 @@ index da91d27..d2e09b0 100644
  typedef struct {
  	uint8_t scr;
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index de3e939..61914f2 100644
+index de3e939..4b8ea37 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -65,6 +65,11 @@ static const font_t *font_largest;	// the large text setting's font (large_font)
@@ -626,7 +610,7 @@ index de3e939..61914f2 100644
  	bool mono = gfx_bpp() == 1;
  	color_t bg = mono || ui_theme == UI_THEME_BLACK_ORANGE ? ui_col.bg : ui_col.tx;
  	color_t fg = bg == ui_col.fg ? ui_col.bg : ui_col.fg;
-@@ -6491,3 +6735,241 @@ void ui_draw_diag(const radio_view_t *v, uint32_t keys, int32_t enc_total, uint8
+@@ -6491,3 +6735,243 @@ void ui_draw_diag(const radio_view_t *v, uint32_t keys, int32_t enc_total, uint8
  #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
  #include "custom_ui.inc"
  #endif
@@ -658,11 +642,13 @@ index de3e939..61914f2 100644
 +		sb_str(&b, name);
 +}
 +
++#if CONFIG_AIR
 +// Why a call heard isn't played, as every style says it
 +static const char *air_why(const air_call_t *c)
 +{
 +	return c->enc ? TR(CALL_WHY_ENCRYPTED, "Encrypted: not played") : TR(CALL_WHY_OTHER_TG, "Other TG: not played");
 +}
++#endif
 +
 +static void w2_who(char *out, size_t len, const char *name, uint32_t id)
 +{
@@ -1009,61 +995,6 @@ index 130caa5..23d35d3 100644
 +#if CONFIG_W2_STYLES
 +// W2WFP style extras (settings_t.w2_extras): bit 0 Modern's LAST line at idle, bit 1 its protocol line
 +uint8_t ui_svc_w2_style_extras(void);
-+#endif
-diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 96dcecb..2cc8533 100644
---- a/core/ui/ui_svc_storage.c
-+++ b/core/ui/ui_svc_storage.c
-@@ -268,6 +268,11 @@ int32_t ui_svc_setting_get(uint8_t id)
- 		settings_read(&st);
- 		return settings_ta_format(&st);
- #endif
-+#if CONFIG_W2_STYLES
-+	case UI_SET_W2_STYLE:
-+		settings_read(&st);
-+		return st.w2_style <= 2 ? st.w2_style : 0;	// UI_W2_STYLE_STANDARD, TACTICAL, MODERN
-+#endif
- #if CONFIG_DSTAR_TX_EQ
- 	case UI_SET_DSTAR_TX_EQ:
- 		settings_read(&st);
-@@ -358,7 +363,11 @@ int32_t ui_svc_setting_get(uint8_t id)
- 		return st.home_text_color < UI_ACCENT_COUNT ? st.home_text_color : UI_ACCENT_DEFAULT;
- 	case UI_SET_THEME:
- 		settings_read(&st);
-+#if CONFIG_W2_STYLES
-+		return settings_theme(&st) == 1 ? 1 : 0;	// Bright (UI_THEME_LIGHT) or Dark (UI_THEME_DARK) mode only
-+#else
- 		return settings_theme(&st);
-+#endif
- 	case UI_SET_ACCENT:
- 		settings_read(&st);
- 		return st.accent & SETTINGS_ACCENT_COLOR;
-@@ -690,6 +699,13 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
- 		settings_end(hal_millis());
- 		return true;
- #endif
-+#if CONFIG_W2_STYLES
-+	case UI_SET_W2_STYLE:
-+		st = settings_begin();
-+		st->w2_style = (uint8_t)(value >= 0 && value <= 2 ? value : 0);
-+		settings_end(hal_millis());
-+		return true;
-+#endif
- #if CONFIG_DMR_TALKER_ALIAS
- 	case UI_SET_ALIAS_FORMAT:
- 		if (value < 0 || value > 3)
-@@ -2195,3 +2211,12 @@ static bool key_set(uint8_t id, int32_t value)
- 	return true;
- }
- #endif
-+
-+#if CONFIG_W2_STYLES
-+uint8_t ui_svc_w2_style_extras(void)
-+{
-+	settings_t st;
-+	settings_read(&st);
-+	return st.w2_extras;
-+}
 +#endif
 diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
 index 02af5ec..280c30d 100644
@@ -1869,19 +1800,6 @@ index 69d0302..cf16428 100644
  TESTS   += gfxTest
  
  gfxTest: gfxTest.c $(UI) $(CORE)/radio/radio_am.c $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fonts/*.inc)
-diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
-index c581907..a6c0a56 100644
---- a/tests/host/settingsTest.c
-+++ b/tests/host/settingsTest.c
-@@ -876,7 +876,7 @@ static void test_settings_pages(void)
- // field that moved would make every stored record load into the wrong fields
- static void test_settings_layout(void)
- {
--	CHECK(sizeof(settings_t) == 464); // the reserved-byte additions must not grow this target
-+	CHECK(sizeof(settings_t) == 468); // the reserved-byte additions must not grow this target
- 	static const struct { size_t got, want; } offs[] = {
- 		{ offsetof(settings_t, vfo), 0 },
- 		{ offsetof(settings_t, squelch), 1 },
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
 index d5a0eb4..f72bf35 100644
 --- a/tests/host/sim/ui_sim.c
