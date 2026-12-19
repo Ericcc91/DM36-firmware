@@ -44,12 +44,52 @@ edit('drivers/bt/atmodule/atmodule.c', [
 	 '\ts->device_count = s->raw_at = s->raw_count = 0;\n\ts->peer[0] = s->acc[0] = 0;'),
 	# the data frame: bytes read as bytes
 	('static void line(atmodule_t *s, uint32_t now)\n{',
-	 '''// A finished +ADATA frame. Text is logged as is; anything else as hex, so the screen shows exactly what arrived.
-// "C:FN<d>=P" / "=R" is function key <d> pressed / released
+	 '''// What the speaker mic sends (seen on hardware), as the text for the Last button row. "press" counts toward Button events
+//   PTT: +PTT=P / +PTT=R    function keys: C:FN<d>=P / =R, and =SHORT or =LONG between them
+//   volume rocker: C:VP* (up) / C:VM* (down)    emergency: C:SP* (down), C:SR* (up), C:SOS=SHORT, C:SOS* (a long press)
+static void adata_event(atmodule_t *s, const char *t)
+{
+	static const struct {
+		const char *frame, *text;
+		bool press, ptt;
+	} events[] = {
+		{ "+PTT=P", "PTT down", true, true }, { "+PTT=R", "PTT up", false, true },
+		{ "C:VP*", "Volume up", true, false }, { "C:VM*", "Volume down", true, false },
+		{ "C:SP*", "SOS down", true, false }, { "C:SR*", "SOS up", false, false },
+		{ "C:SOS=SHORT", "SOS short", false, false }, { "C:SOS*", "SOS long", false, false },
+	};
+	for (unsigned i = 0; i < sizeof events / sizeof events[0]; i++) {
+		if (strcmp(t, events[i].frame) == 0) {
+			if (events[i].ptt) {	// one PTT state, shared with +HFREQ: a repeat of it is not an event
+				if (events[i].press == s->ptt_down) {
+					return;
+				}
+				s->ptt_down = events[i].press;
+			}
+			s->counts.ptt += events[i].press;
+			snprintf(s->acc, sizeof s->acc, "%s", events[i].text);
+			return;
+		}
+	}
+	if (strncmp(t, "C:FN", 4) == 0 && t[4] >= '0' && t[4] <= '9' && t[5] == '=') {
+		const char *v = t + 6;
+		const char *what = strcmp(v, "P") == 0 ? "down" : strcmp(v, "R") == 0 ? "up" :
+				   strcmp(v, "SHORT") == 0 ? "short" : strcmp(v, "LONG") == 0 ? "long" : NULL;
+		if (what != NULL) {
+			s->counts.ptt += v[0] == 'P';
+			snprintf(s->acc, sizeof s->acc, "FN%c %s", t[4], what);
+		}
+	}
+}
+
+// A finished +ADATA frame. Text is logged as is; anything else as hex, so the screen shows exactly what arrived.
 static void adata_done(atmodule_t *s)
 {
 	char t[2u * ATMODULE_ADATA_MAX + 2u];
 	size_t n = s->payload_len;
+	if (n > 1 && s->adata[n - 1] == 0) {
+		n--;	// the module ends some frames with a zero byte
+	}
 	bool text = true;
 	for (size_t i = 0; i < n; i++) {
 		text = text && (uint8_t)s->adata[i] >= 0x20 && (uint8_t)s->adata[i] < 0x7f;
@@ -67,11 +107,8 @@ static void adata_done(atmodule_t *s)
 		t[1 + 2 * (n < 15 ? n : 15)] = 0;
 	}
 	log_line(s, t);
-	if (text && n == 7 && memcmp(t, "C:FN", 4) == 0 && t[4] >= '0' && t[4] <= '9' && t[5] == '=' &&
-	    (t[6] == 'P' || t[6] == 'R')) {
-		bool down = t[6] == 'P';
-		s->counts.ptt += down;
-		snprintf(s->acc, sizeof s->acc, "FN%c %s", t[4], down ? "down" : "up");
+	if (text) {
+		adata_event(s, t);
 	}
 	s->payload_len = s->payload_at = 0;
 	s->adata_frame = false;
