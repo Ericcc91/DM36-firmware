@@ -51,7 +51,7 @@ class StandardReceiveTools(unittest.TestCase):
                 patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                 patch.object(build_current, 'run') as run:
             build_current.main()
-        *patches, sync_catalogs, make = [call.args for call in run.call_args_list]
+        *patches, w2_patch, w2_settings, sync_catalogs, make = [call.args for call in run.call_args_list]
         expected = ('weak-uhf-rx.patch', 'ui-bubble-palettes.patch', 'startup-cat.patch',
                     'tier3-control-replies.patch', 'night-shift-green.patch', 'ui-bubble-channels.patch',
                     'ui-bubble-light-pink.patch',
@@ -78,6 +78,9 @@ class StandardReceiveTools(unittest.TestCase):
             expected += ('data-rx.patch',)
         self.assertEqual(patches, [('git', 'apply', '--binary', build_current.PATCH_DIR / name)
                                    for name in expected])
+        # RadioWorks screen styles: the patch, then the settings/storage edits that fit every variant
+        self.assertEqual(w2_patch, ('git', 'apply', '--binary', build_current.PATCH_DIR / 'w2-screen-styles.patch'))
+        self.assertEqual(w2_settings[:2], ('python3', build_current.PATCH_DIR / 'w2-screen-styles-settings.py'))
         self.assertEqual(sync_catalogs[0], 'python3')
         self.assertEqual(sync_catalogs[1].name, 'i18n.py')
         self.assertEqual(sync_catalogs[2], '--sync')
