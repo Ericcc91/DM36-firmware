@@ -160,4 +160,37 @@ static const ui_scr_def_t bt_audio_screen = {
 static const ui_scr_def_t bt_devices_screen = {'''),
 	('\t[SCR_BT_DEVICES] = &bt_devices_screen,\n', '\t[SCR_BT_DEVICES] = &bt_devices_screen,\n\t[SCR_BT_AUDIO] = &bt_audio_screen,\n'),
 ])
+# ---- fault diagnostics: why the session faulted, and the last bytes the module sent ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('\tuint8_t raw_at, raw_count;\n',
+	 '\tuint8_t raw_at, raw_count;\n'
+	 '\tuint8_t last[32], last_at;\t// the last bytes received, for the fault note\n\tchar why;\t// what is about to fault the session: B bad line, T time-out, U UART error, D disconnect mid-command\n'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('void atmodule_fault(atmodule_t *s, uint32_t now)\n{\n',
+	 'static void log_line(atmodule_t *s, const char *l);\n\n// A fault leaves two lines in the module log (shown on the Devices and Audio test screens): the reason and the last 28\n'
+	 '// bytes as text, then the last 14 as hex, so the module\'s last words can be read off the radio\n'
+	 'static void fault_note(atmodule_t *s)\n{\n'
+	 '\tstatic const char hex[] = "0123456789ABCDEF";\n'
+	 '\tchar t[33], x[33];\n'
+	 '\tt[0] = \'!\';\n\tt[1] = s->why != 0 ? s->why : \'?\';\n\tt[2] = \' \';\n'
+	 '\tfor (uint8_t i = 0; i < 28; i++) {\n'
+	 '\t\tuint8_t b = s->last[(uint8_t)(s->last_at + 4u + i) & 31u];\n'
+	 '\t\tt[3 + i] = b >= 32 && b < 127 ? (char)b : \'.\';\n\t}\n'
+	 '\tt[31] = 0;\n'
+	 '\tx[0] = \'x\';\n\tx[1] = \' \';\n'
+	 '\tfor (uint8_t i = 0; i < 14; i++) {\n'
+	 '\t\tuint8_t b = s->last[(uint8_t)(s->last_at + 18u + i) & 31u];\n'
+	 '\t\tx[2 + 2 * i] = hex[b >> 4];\n\t\tx[3 + 2 * i] = hex[b & 15];\n\t}\n'
+	 '\tx[30] = 0;\n'
+	 '\tlog_line(s, x);\n\tlog_line(s, t);\n\ts->why = 0;\n}\n\n'
+	 'void atmodule_fault(atmodule_t *s, uint32_t now)\n{\n\tif (s->state != ATMODULE_FAULT && s->state != ATMODULE_DISABLED) {\n\t\tfault_note(s);\n\t}\n'),
+	('static void bad(atmodule_t *s, uint32_t now)\n{\n', 'static void bad(atmodule_t *s, uint32_t now)\n{\n\ts->why = \'B\';\n'),
+	('\t\ts->last_rx = now;\n', '\t\ts->last_rx = now;\n\t\ts->last[s->last_at++ & 31u] = b;\n'),
+	('\t\ts->counts.timeouts++;\n\t\tatmodule_fault(s, now);\n\t}\n\tfor (size_t i = 0;', '\t\ts->counts.timeouts++;\n\t\ts->why = \'T\';\n\t\tatmodule_fault(s, now);\n\t}\n\tfor (size_t i = 0;'),
+	('\t\ts->counts.timeouts++;\n\t\tatmodule_fault(s, now);\n\t\treturn;\n\t}\n\tuint8_t buf[64]', '\t\ts->counts.timeouts++;\n\t\ts->why = \'T\';\n\t\tatmodule_fault(s, now);\n\t\treturn;\n\t}\n\tuint8_t buf[64]'),
+	('\tif (s->state == ATMODULE_STARTING) {\n\t\treturn false;\n\t}\n\tatmodule_fault(s, now);\n\treturn true;',
+	 '\tif (s->state == ATMODULE_STARTING) {\n\t\treturn false;\n\t}\n\ts->why = \'U\';\n\tatmodule_fault(s, now);\n\treturn true;'),
+	('\t\tif (s->pending) {\n\t\t\tatmodule_fault(s, now);', '\t\tif (s->pending) {\n\t\t\ts->why = \'D\';\n\t\t\tatmodule_fault(s, now);'),
+])
 print('bluetooth audio test applied')
