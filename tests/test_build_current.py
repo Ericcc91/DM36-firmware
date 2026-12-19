@@ -68,7 +68,8 @@ class StandardReceiveTools(unittest.TestCase):
         expected += ('my-radio-digital-identity.patch',
                      'my-radio-digital-identity-dstar.patch' if dstar else 'my-radio-digital-identity-nodstar.patch')
         expected += ('dm36-nxdn-order-full.patch' if dstar else 'dm36-nxdn-order-lean.patch',
-                     'dm36-nxdn-selector.patch', 'wiresx-status-confirmation.patch', 'ysf-wiresx-directory.patch', 'dm36-ysf-budget.patch')
+                     'dm36-nxdn-selector.patch', 'wiresx-status-confirmation.patch', 'ysf-wiresx-directory.patch',
+                     'ysf-wiresx-reply-diagnostics.patch', 'dm36-ysf-budget.patch')
         if '--extended-fm' in arguments:
             expected += ('extended-fm.patch',)
         phase2 = '--p25-phase2' in arguments
