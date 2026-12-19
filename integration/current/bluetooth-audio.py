@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Bluetooth accessory audio, first step: an "Audio test" screen (Settings > Bluetooth > Audio test).
+
+The stock firmware's module commands for audio are known (link on/off, microphone and speaker enable, gains, audio
+on/off) but not the order it sends them in, or whether the radio switches an audio path of its own. So each command, and a
+few sequences, is a row the person can press while a speaker mic is connected, and the module's last replies show below
+them. Whatever sound moves tells which sequence the radio needs; the next step makes it automatic.
+Nothing here transmits and nothing is sent by itself. Run after bt_keys.py.
+"""
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('.')
+
+
+def edit(rel, pairs):
+	p = root / rel
+	s = p.read_text()
+	for old, new in pairs:
+		if s.count(old) != 1:
+			sys.exit(f'{rel}: expected one match, found {s.count(old)} for {old[:70]!r}')
+		s = s.replace(old, new, 1)
+	p.write_text(s)
+
+
+# ---- driver: the command table ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('uint8_t atmodule_key_pop(atmodule_t *s);',
+	 '// The module commands for headset audio (the stock firmware\'s), in sequences the audio test screen sends one by one:\n'
+	 '// 0 link on, 1 link off, 2 gains, 3 mic on, 4 speaker on, 5 audio on, 6 all on, 7 all off, 8 ask the link. NULL past\n'
+	 '// the last command of a sequence, or for a sequence there is not\n'
+	 '#define ATMODULE_AUDIO_SEQS 9u\n'
+	 'const char *atmodule_audio_cmd(uint8_t seq, uint8_t pos);\n'
+	 'uint8_t atmodule_key_pop(atmodule_t *s);'),
+	('uint8_t atmodule_stream_accessory_key(void);',
+	 'uint8_t atmodule_stream_accessory_key(void);\nbool atmodule_stream_audio(uint8_t seq);'),
+	('ATMODULE_OP_DISCONNECT,\n', 'ATMODULE_OP_DISCONNECT, ATMODULE_OP_AUDIO,\n'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('// A programmable or emergency button press for the UI',
+	 'static const char *const audio_cmd[] = {\n'
+	 '\t"AT+AGHF=1", "AT+AGHF=0", "AT+MICGAIN=15", "AT+SPKGAIN=25", "AT+MICEN=1", "AT+MICEN=0", "AT+SPKEN=1", "AT+SPKEN=0",\n'
+	 '\t"AT+AUDIO=1", "AT+AUDIO=0", "AT+AGHF?",\n'
+	 '};\n'
+	 '// Indexes into audio_cmd, 0xff ends a sequence\n'
+	 'static const uint8_t audio_seq[ATMODULE_AUDIO_SEQS][7] = {\n'
+	 '\t{ 0, 0xff }, { 1, 0xff }, { 2, 3, 0xff }, { 4, 0xff }, { 6, 0xff }, { 8, 0xff },\n'
+	 '\t{ 0, 2, 3, 4, 6, 8, 0xff },\t// all on\n'
+	 '\t{ 9, 7, 5, 1, 0xff },\t// all off, the reverse\n'
+	 '\t{ 10, 0xff },\n'
+	 '};\n'
+	 '\n'
+	 'const char *atmodule_audio_cmd(uint8_t seq, uint8_t pos)\n{\n'
+	 '\tif (seq >= ATMODULE_AUDIO_SEQS || pos >= sizeof audio_seq[0] || audio_seq[seq][pos] == 0xff) {\n\t\treturn NULL;\n\t}\n'
+	 '\treturn audio_cmd[audio_seq[seq][pos]];\n}\n'
+	 '\n'
+	 '// A programmable or emergency button press for the UI'),
+])
+
+# ---- stream: send a sequence, one command every 250 ms ----
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static char ctl_mac[13];\n',
+	 'static char ctl_mac[13];\nstatic volatile uint8_t ctl_seq;\nstatic uint8_t ctl_pos;\nstatic uint32_t audio_next;\t// the next audio command goes out at this time\n'),
+	('\tcase ATMODULE_OP_STOP:\n\t\tif (send_stop()) {',
+	 '\tcase ATMODULE_OP_AUDIO: {\n'
+	 '\t\tif (scanning != 0) {\n\t\t\tif (send_stop()) {\n\t\t\t\tscanning = 0;\n\t\t\t}\n\t\t\tbreak;\n\t\t}\n'
+	 '\t\tconst char *c = atmodule_audio_cmd(ctl_seq, ctl_pos);\n'
+	 '\t\tif (c == NULL) {\n\t\t\tctl_op = 0;\n\t\t} else if ((int32_t)(now - audio_next) >= 0 && atmodule_control(&state, c)) {\n'
+	 '\t\t\tctl_pos++;\n\t\t\taudio_next = now + 250u;\n\t\t}\n'
+	 '\t\tbreak;\n\t}\n'
+	 '\tcase ATMODULE_OP_STOP:\n\t\tif (send_stop()) {'),
+	('uint8_t atmodule_stream_scanning(void)\n',
+	 'bool atmodule_stream_audio(uint8_t seq)\n{\n'
+	 '\tif (!bound || reported_state != ATMODULE_IDLE || ctl_op != ATMODULE_OP_NONE || atmodule_audio_cmd(seq, 0) == NULL) {\n\t\treturn false;\n\t}\n'
+	 '\tctl_seq = seq;\n\tctl_pos = 0;\n\tctl_op = ATMODULE_OP_AUDIO;\t// last: the host task acts on it once it is set\n\treturn true;\n}\n\n'
+	 'uint8_t atmodule_stream_scanning(void)\n'),
+])
+
+# ---- UI service ----
+edit('core/ui/ui_svc.h', [
+	('uint8_t ui_svc_bluetooth_key(void);\n',
+	 'uint8_t ui_svc_bluetooth_key(void);\n'
+	 '// Send an audio test sequence to the module (atmodule_audio_cmd): 0 sent, -1 Host port is not Bluetooth, -2 not ready\n'
+	 'int ui_svc_bluetooth_audio(uint8_t seq);\n'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK uint8_t ui_svc_bluetooth_key(void) { return 0; }\n',
+	 'WEAK uint8_t ui_svc_bluetooth_key(void) { return 0; }\nWEAK int ui_svc_bluetooth_audio(uint8_t seq) { (void)seq; return -1; }\n'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('uint8_t ui_svc_bluetooth_key(void)\n{\n',
+	 'int ui_svc_bluetooth_audio(uint8_t seq)\n{\n'
+	 '\tif (!hostlink_bluetooth_selected()) {\n\t\treturn -1;\n\t}\n'
+	 '\treturn atmodule_stream_audio(seq) ? 0 : -2;\n}\n\n'
+	 'uint8_t ui_svc_bluetooth_key(void)\n{\n'),
+])
+
+# ---- the screen ----
+edit('core/ui/ui_nav.h', [
+	('\tSCR_BT_DEVICES,', '\tSCR_BT_AUDIO,\t\t\t// Settings > Bluetooth > Audio test: the module\'s audio commands (CONFIG_BT_MODULE_TRANSPORT)\n\tSCR_BT_DEVICES,'),
+])
+edit('core/ui/ui_menus.c', [
+	('SA_BT_BATT, SA_BT_DEVICES };', 'SA_BT_BATT, SA_BT_DEVICES, SA_BT_AUDIO };'),
+	('s->id == SA_BT_BATT || s->id == SA_BT_DEVICES)))', 's->id == SA_BT_BATT || s->id == SA_BT_DEVICES || s->id == SA_BT_AUDIO)))'),
+	('\t\tcase SA_BT_DEVICES: ui_push(SCR_BT_DEVICES, 0); break;\n',
+	 '\t\tcase SA_BT_DEVICES: ui_push(SCR_BT_DEVICES, 0); break;\n\t\tcase SA_BT_AUDIO: ui_push(SCR_BT_AUDIO, 0); break;\n'),
+	('UI_SET_BT_KEY_FIRST + 7, v_btfn, n_btfn),\n};',
+	 'UI_SET_BT_KEY_FIRST + 7, v_btfn, n_btfn),\n'
+	 '\tACTION(TRN(SET_ROW_BT_AUDIO_TEST, "Audio test"), "speaker mic headset sound microphone", SA_BT_AUDIO),\n};'),
+	('static const ui_scr_def_t bt_devices_screen = {',
+	 '''// ======================= Settings > Bluetooth > Audio test: send the module's audio commands, see its replies ======
+// One row per command or sequence (atmodule_audio_cmd), then the module's last lines like the Devices screen
+
+static const struct { tr_id_t label; const char *value; } btau_rows[] = {
+	{ TRN(BT_AUDIO_LINK_ON, "Link on"), "AGHF=1" }, { TRN(BT_AUDIO_LINK_OFF, "Link off"), "AGHF=0" },
+	{ TRN(BT_AUDIO_GAINS, "Gains"), "MIC 15 SPK 25" }, { TRN(BT_AUDIO_MIC_ON, "Mic on"), "MICEN=1" },
+	{ TRN(BT_AUDIO_SPK_ON, "Speaker on"), "SPKEN=1" }, { TRN(BT_AUDIO_AUDIO_ON, "Audio on"), "AUDIO=1" },
+	{ TRN(BT_AUDIO_ALL_ON, "All on"), "6 commands" }, { TRN(BT_AUDIO_ALL_OFF, "All off"), "4 commands" },
+	{ TRN(BT_AUDIO_ASK_LINK, "Ask link"), "AGHF?" },
+};
+
+static uint16_t btau_count(void)
+{
+	ui_svc_bluetooth_devices(&btd);
+	return (uint16_t)(sizeof btau_rows / sizeof btau_rows[0] + btd_logs());
+}
+
+static void btau_item(uint16_t i, ui_item_t *it)
+{
+	it->label[0] = it->value[0] = 0;
+	if (i < sizeof btau_rows / sizeof btau_rows[0]) {
+		str_copy(it->label, sizeof it->label, tr(btau_rows[i].label));
+		str_copy(it->value, sizeof it->value, btau_rows[i].value);
+		return;
+	}
+	str_copy(it->label, sizeof it->label, btd.log[i - sizeof btau_rows / sizeof btau_rows[0]]);
+	it->flags |= UI_ITEM_DIM;
+}
+
+static void btau_select(uint16_t i, bool hold)
+{
+	(void)hold;
+	if (i >= sizeof btau_rows / sizeof btau_rows[0])
+		return;	// a log line
+	int r = ui_svc_bluetooth_audio((uint8_t)i);
+	if (r == -1)
+		ui_toast(TR(BLUETOOTH_TOAST_NEEDS_PORT, "Host port must be Bluetooth"));
+	else if (r == -2)
+		ui_toast(TR(BT_DEV_NOT_READY, "Bluetooth not ready"));
+	else
+		ui_toast(TR(BT_AUDIO_SENT, "Sent"));
+}
+
+static const ui_scr_def_t bt_audio_screen = {
+	.name = "bt-audio", .flags = SF_LIST, .prefix = TRN(BT_AUDIO_TITLE, "Audio test"),
+	.hint = TRN(HINT_OK_PICK_BACK, "OK pick  Back"),
+	.count = btau_count, .item = btau_item, .select = btau_select,
+};
+
+static const ui_scr_def_t bt_devices_screen = {'''),
+	('\t[SCR_BT_DEVICES] = &bt_devices_screen,\n', '\t[SCR_BT_DEVICES] = &bt_devices_screen,\n\t[SCR_BT_AUDIO] = &bt_audio_screen,\n'),
+])
+print('bluetooth audio test applied')

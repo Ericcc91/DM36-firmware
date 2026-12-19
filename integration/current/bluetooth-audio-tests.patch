@@ -1,0 +1,63 @@
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+index f5a187a..18a5aa1 100644
+--- a/tests/host/atmoduleTest.c
++++ b/tests/host/atmoduleTest.c
+@@ -221,6 +221,21 @@ static void buttons(void)
+ 	frame("C:SOS*", 6); assert(strcmp(s.acc, "SOS long") == 0 && s.state == ATMODULE_IDLE && s.counts.malformed == 0); cases++;
+ 	frame("C:FN9=X", 7); assert(strcmp(s.acc, "SOS long") == 0); cases++;	// an unknown state is logged and changes nothing
+ 	frame("C:ZZ=1", 6); assert(strcmp(s.acc, "SOS long") == 0 && s.state == ATMODULE_IDLE); cases++;
++	// the audio test sequences: the stock firmware's commands, in order, and nothing past the end
++	assert(strcmp(atmodule_audio_cmd(0, 0), "AT+AGHF=1") == 0 && atmodule_audio_cmd(0, 1) == NULL); cases++;
++	assert(strcmp(atmodule_audio_cmd(1, 0), "AT+AGHF=0") == 0); cases++;
++	assert(strcmp(atmodule_audio_cmd(2, 0), "AT+MICGAIN=15") == 0 && strcmp(atmodule_audio_cmd(2, 1), "AT+SPKGAIN=25") == 0 && atmodule_audio_cmd(2, 2) == NULL); cases++;
++	assert(strcmp(atmodule_audio_cmd(3, 0), "AT+MICEN=1") == 0 && strcmp(atmodule_audio_cmd(4, 0), "AT+SPKEN=1") == 0 && strcmp(atmodule_audio_cmd(5, 0), "AT+AUDIO=1") == 0); cases++;
++	static const char *const on[] = { "AT+AGHF=1", "AT+MICGAIN=15", "AT+SPKGAIN=25", "AT+MICEN=1", "AT+SPKEN=1", "AT+AUDIO=1" };
++	for (uint8_t i = 0; i < 6; i++) { assert(strcmp(atmodule_audio_cmd(6, i), on[i]) == 0); cases++; }
++	assert(atmodule_audio_cmd(6, 6) == NULL); cases++;
++	static const char *const off[] = { "AT+AUDIO=0", "AT+SPKEN=0", "AT+MICEN=0", "AT+AGHF=0" };
++	for (uint8_t i = 0; i < 4; i++) { assert(strcmp(atmodule_audio_cmd(7, i), off[i]) == 0); cases++; }
++	assert(atmodule_audio_cmd(7, 4) == NULL && strcmp(atmodule_audio_cmd(8, 0), "AT+AGHF?") == 0); cases++;
++	assert(atmodule_audio_cmd(ATMODULE_AUDIO_SEQS, 0) == NULL && atmodule_audio_cmd(255, 0) == NULL && atmodule_audio_cmd(0, 255) == NULL); cases++;
++	// every command fits the control buffer and goes out
++	for (uint8_t q = 0; q < ATMODULE_AUDIO_SEQS; q++)
++		for (uint8_t i = 0; atmodule_audio_cmd(q, i) != NULL; i++) { assert(strlen(atmodule_audio_cmd(q, i)) + 2 <= sizeof s.ctl); cases++; }
+ 	// the buttons the radio can assign a function to: B1, B2, B3 (FN3, FN2, FN1) and Emergency, short and long
+ 	while (atmodule_key_pop(&s)) {}
+ 	frame("C:FN3=P", 7); frame("C:FN3=R", 7); frame("+PTT=P", 6); frame("C:VP*\0", 6); frame("C:SP*", 5); frame("C:SR*", 5);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index e047d00..46ca4ec 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -805,6 +805,15 @@ uint8_t ui_svc_bluetooth_key(void)
+ static ui_bt_devices_t sim_btd;
+ static char sim_bt_last[40];	// the last action the screen asked for ("scan", "scan-le", "connect:<mac>", "disconnect")
+ void ui_svc_bluetooth_devices(ui_bt_devices_t *d) { *d = sim_btd; }
++int ui_svc_bluetooth_audio(uint8_t seq)
++{
++	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
++		return -1;
++	if (sim_bt_state != UI_BT_READY)
++		return -2;
++	snprintf(sim_bt_last, sizeof sim_bt_last, "audio:%u", (unsigned)seq);
++	return 0;
++}
+ int ui_svc_bluetooth_action(ui_bt_action_t a, const char *mac)
+ {
+ 	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 25246dd..bb854e8 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1127,6 +1127,12 @@ static const flow_t flows[] = {
+ 	{ "S mic button B3 press", "ok 7 up up ok ok down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:5 wait:200", "locked=1", 0, false },
+ 	{ "S mic button emergency button hold", "ok 7 up up ok ok down down down down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:8 wait:200", "locked=1", 0, false },
+ 	{ "S mic button an unknown code does nothing", "ok 7 up up ok ok down down down down down down ok ok ok ok ok ok", "bt-btn:9 bt-btn:0 wait:200", "locked=0", 0, false },
++	{ "S Bluetooth audio test opens", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ", "ok", "screen=bt-audio focus=Link_on", 1, false },
++	{ "S Bluetooth audio test link on", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok", "ok wait:200", "btact=audio:0 toast=Sent", 1, false },
++	{ "S Bluetooth audio test all on", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down", "ok wait:200", "btact=audio:6 toast=Sent", 1, false },
++	{ "S Bluetooth audio test all off", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down", "ok wait:200", "btact=audio:7 toast=Sent", 1, false },
++	{ "S Bluetooth audio test ask link", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down", "ok wait:200", "btact=audio:8", 1, false },
++	{ "S Bluetooth audio test needs the module ready", "ok 7 up up ok ok bt-state:1 down down down down down down down down down down down down down down ok", "ok wait:200", "toast=Bluetooth_not_ready", 1, false },
+ 	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
+ 	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },
+ 	{ "S Bluetooth devices scan BLE", "ok 7 up up ok ok bt-state:3 down down ok down", "ok wait:200", "btact=scan-le toast=Scanning", 1, false },
