@@ -1,0 +1,115 @@
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+index febfcd2..7f7d49a 100644
+--- a/tests/host/atmoduleTest.c
++++ b/tests/host/atmoduleTest.c
+@@ -161,6 +161,40 @@ static void devices(void)
+ 	// a new module session starts with an empty list and no peer
+ 	atmodule_disable(&s, now); assert(atmodule_enable(&s, now)); assert(s.device_count == 0 && s.raw_count == 0 && s.peer[0] == 0); cases++;
+ }
++static void buttons(void)
++{
++	// the speaker mic's PTT: +HFREQ:1 / :0, with repeats of the same value that are not new events
++	setup();
++	feed("+HFREQ:0\r\n"); assert(s.acc[0] == 0 && s.counts.ptt == 0 && !s.ptt_down); cases++;
++	feed("+HFREQ:1\r\n+HFREQ:1\r\n"); assert(strcmp(s.acc, "PTT down") == 0 && s.counts.ptt == 1 && s.ptt_down); cases++;
++	feed("+HFREQ:0\r\n+HFREQ:0\r\n+HFREQ:0\r\n"); assert(strcmp(s.acc, "PTT up") == 0 && s.counts.ptt == 1 && !s.ptt_down); cases++;
++	feed("+HFREQ:1\r\n"); assert(s.counts.ptt == 2); cases++;
++	feed("+HFREQ:7\r\n+HFREQ:\r\n+HFREQ:10\r\n"); assert(strcmp(s.acc, "PTT down") == 0 && s.counts.ptt == 2 && s.state == ATMODULE_IDLE); cases++;
++	feed("+READY\r\n"); assert(!s.ptt_down); cases++;	// a lost link is a released button
++	tick(0); feed("OK\r\n+VER:test\r\n");
++	// a programmable button: +ADATA:00,7 and then exactly seven bytes
++	feed("+ADATA:00,7\r\nC:FN3=P\r\n"); assert(strcmp(s.acc, "FN3 down") == 0 && s.counts.ptt == 3 && s.state == ATMODULE_IDLE); cases++;
++	assert(strcmp(s.raw[(s.raw_at + 2) % 3], "C:FN3=P") == 0); cases++;	// the frame text is on the log, the header is not
++	feed("+ADATA:00,7\r\nC:FN3=R\r\n"); assert(strcmp(s.acc, "FN3 up") == 0 && s.counts.ptt == 3); cases++;
++	// the same, one byte at a time, and with no line ending after the frame
++	for (const char *p = "+ADATA:00,7\r\nC:FN1=P"; *p; p++) feed((char[]){*p, 0});
++	assert(strcmp(s.acc, "FN1 down") == 0 && s.counts.ptt == 4 && s.line_len == 0 && s.payload_len == 0); cases++;
++	feed("+HFREQ:1\r\n"); assert(strcmp(s.acc, "PTT down") == 0 && s.state == ATMODULE_IDLE); cases++;
++	// bytes that look like line endings, a zero, and high bytes inside a frame are only frame bytes, shown as hex
++	atmodule_feed(&s, (const uint8_t *)"+ADATA:00,6\r\n\r\n\x00\xff\n\r+HFREQ:0\r\n", 29, now);
++	assert(s.state == ATMODULE_IDLE && strcmp(s.raw[(s.raw_at + 2) % 3], "x0D0A00FF0A0D") == 0); cases++;
++	assert(strcmp(s.acc, "PTT up") == 0 && s.counts.malformed == 0); cases++;
++	// a frame text that is not a function key is logged and changes nothing
++	feed("+ADATA:00,6\r\nhello!\r\n"); assert(strcmp(s.raw[(s.raw_at + 2) % 3], "hello!") == 0 && strcmp(s.acc, "PTT up") == 0); cases++;
++	// headers that are not frames are ignored: no fault, and the next line reads normally
++	feed("+ADATA:00,0\r\n+ADATA:00,17\r\n+ADATA:x,7\r\n+ADATA:00,\r\n+ADATA\r\n+HFREQ:1\r\n");
++	assert(s.state == ATMODULE_IDLE && s.payload_len == 0 && strcmp(s.acc, "PTT down") == 0); cases++;
++	// a frame that stalls is dropped, not a fault
++	feed("+ADATA:00,7\r\nC:F"); tick(600);
++	feed("+HFREQ:0\r\n"); assert(s.state == ATMODULE_IDLE && s.payload_len == 0 && strcmp(s.acc, "PTT up") == 0); cases++;
++	// a new module session starts with no button event
++	atmodule_disable(&s, now); assert(atmodule_enable(&s, now)); assert(s.acc[0] == 0); cases++;
++}
+ static void partitions(void)
+ {
+ 	uint8_t payload[999], frame[1024], got[1200];
+@@ -321,7 +355,8 @@ static void identity_at_retry(void)
+ int main(void)
+ {
+ 	lifecycle();
+-	devices(); partitions(); invalid(); transmit(); properties(); adapter(); drains_when_idle(); identity_at_retry();
++	devices();
++	buttons(); partitions(); invalid(); transmit(); properties(); adapter(); drains_when_idle(); identity_at_retry();
+ 	printf("atmodule: %u cases passed (no RF callback linked)\n",cases);
+ 	return 0;
+ }
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index f3f4d09..e7f051e 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -785,7 +785,7 @@ bool radio_req_dmr_replay(radio_dmr_replay_cmd_t cmd)
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+ static ui_bluetooth_state_t sim_bt_state;
+ ui_bluetooth_state_t ui_svc_bluetooth_state(void) { return sim_bt_state; }
+-static ui_bt_accessory_t sim_bt_acc = { -1, -1, 0 };
++static ui_bt_accessory_t sim_bt_acc = { -1, -1, 0, "" };
+ void ui_svc_bluetooth_accessory(ui_bt_accessory_t *a) { *a = sim_bt_acc; }
+ static ui_bt_devices_t sim_btd;
+ static char sim_bt_last[40];	// the last action the screen asked for ("scan", "scan-le", "connect:<mac>", "disconnect")
+@@ -3214,7 +3214,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_ARS_SERVER, 0);
+ 	ui_svc_setting_set(UI_SET_IP_GATEWAY, 0);
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+-	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0, "" };
+ 	memset(&sim_btd, 0, sizeof sim_btd);
+ 	sim_bt_last[0] = 0;
+ #endif
+@@ -4351,6 +4351,15 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(20);
+ 		return true;
+ 	}
++	if (strcmp(t, "bt-acc") == 0 && arg != NULL) {	// bt-acc:FN3_down, a button event as text
++		snprintf(sim_bt_acc.text, sizeof sim_bt_acc.text, "%s", arg);
++		for (char *c = sim_bt_acc.text; *c; c++)
++			if (*c == '_')
++				*c = ' ';
++		sim_bt_acc.events++;
++		advance(20);
++		return true;
++	}
+ 	if (strcmp(t, "bt-batt") == 0 && arg != NULL) {	// bt-batt:N, an accessory +PTTBATT:N
+ 		sim_bt_acc.battery = (int16_t)atoi(arg);
+ 		sim_bt_acc.events++;
+@@ -4368,7 +4377,7 @@ static bool run_token(char *t, char *err, size_t len)
+ #endif
+ 	if (strcmp(t, "reboot") == 0) {		// power off and on: the screens start over, the settings stay
+ 	#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+-	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0, "" };
+ 	memset(&sim_btd, 0, sizeof sim_btd);
+ 	sim_bt_last[0] = 0;
+ #endif
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 203a76c..3b9be79 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1113,6 +1113,8 @@ static const flow_t flows[] = {
+ 	  "focus=Bluetooth_status shows=Fault hostport=1", 0, false },
+ 	{ "S accessory last button is empty at first", "ok 7 up up ok ok down down down", "wait:1000", "focus=Last_button shows=- hostport=1", 0, false },
+ 	{ "S accessory last button", "ok 7 up up ok ok down down down", "bt-key:3 wait:1000", "focus=Last_button shows=3 hostport=1", 0, false },
++	{ "S accessory last button shows a button event as text", "ok 7 up up ok ok down down down", "bt-acc:FN3_down wait:1000",
++	  "focus=Last_button shows=FN3_down hostport=1", 0, false },
+ 	{ "S accessory button events counted", "ok 7 up up ok ok down down down down", "bt-key:1 bt-key:0 wait:1000", "focus=Button_events shows=2 hostport=1", 0, false },
+ 	{ "S accessory battery", "ok 7 up up ok ok down down down down down", "bt-batt:80 wait:1000", "focus=Accessory_battery shows=80% hostport=1", 0, false },
+ 	{ "S accessory rows need the module on", "", "ok 7 up up ok down down down ok", "focus=Last_button toast=Host_port_must hostport=0", 9, false },
