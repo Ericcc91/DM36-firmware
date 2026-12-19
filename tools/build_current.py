@@ -541,6 +541,13 @@ def main():
 	# RadioWorks screen styles (Standard, Tactical, Modern + tile-grid hub); MIT, see core/ui/ui_w2_styles.c
 	run('git', 'apply', '--binary', PATCH_DIR / 'w2-screen-styles.patch', cwd=tree)
 	run('python3', PATCH_DIR / 'w2-screen-styles-settings.py', tree, cwd=tree)
+	if args.board == 'dm36':
+		# Settings > Bluetooth: Host port, status and the accessory button monitor (the module's +PTTKEY events)
+		run('python3', PATCH_DIR / 'bluetooth-menu.py', tree, cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-menu-tests.patch', cwd=tree)
+	# Settings > Bluetooth > Devices: scan, connect, disconnect and the module's last lines
+	run('python3', PATCH_DIR / 'bluetooth-devices.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-devices-tests.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
