@@ -548,6 +548,9 @@ def main():
 	# Settings > Bluetooth > Devices: scan, connect, disconnect and the module's last lines
 	run('python3', PATCH_DIR / 'bluetooth-devices.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-devices-tests.patch', cwd=tree)
+	# The accessory's real button messages (+HFREQ, +ADATA frames), read as frames so a button press cannot fault the session
+	run('python3', PATCH_DIR / 'bluetooth-buttons.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-buttons-tests.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
