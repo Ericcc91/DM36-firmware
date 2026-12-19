@@ -71,7 +71,7 @@ index 5fa8b0a..88b6ce3 100644
  	keymap_entry_t digit_map = digit;
  	uint16_t slots[KEYASSIGN_SLOTS] = { 0 };
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index e7f051e..8d9cce9 100644
+index e7f051e..e047d00 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -87,6 +87,7 @@
@@ -103,7 +103,19 @@ index e7f051e..8d9cce9 100644
  static ui_bt_devices_t sim_btd;
  static char sim_bt_last[40];	// the last action the screen asked for ("scan", "scan-le", "connect:<mac>", "disconnect")
  void ui_svc_bluetooth_devices(ui_bt_devices_t *d) { *d = sim_btd; }
-@@ -3214,6 +3229,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -3047,6 +3062,11 @@ static void step(void)
+ 	view.rssi_sample_hz = view.ch.rx_hz;
+ 	view.rssi_sample_ms = now_ms;
+ 	view.rssi_sample_dbm = view.rssi_dbm;
++#endif
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	input_event_t bt_ev;
++	if (ui_app_bt_key(&bt_ev))	// a speaker-mic button: the UI task sends it as a key
++		ui_app_key(&bt_ev);
+ #endif
+ 	if (ui_app_tick(&view, now_ms))
+ 		ui_app_draw();
+@@ -3214,6 +3234,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	ui_svc_setting_set(UI_SET_ARS_SERVER, 0);
  	ui_svc_setting_set(UI_SET_IP_GATEWAY, 0);
  #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
@@ -113,7 +125,7 @@ index e7f051e..8d9cce9 100644
  	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0, "" };
  	memset(&sim_btd, 0, sizeof sim_btd);
  	sim_bt_last[0] = 0;
-@@ -4351,6 +4369,11 @@ static bool run_token(char *t, char *err, size_t len)
+@@ -4351,6 +4374,11 @@ static bool run_token(char *t, char *err, size_t len)
  		advance(20);
  		return true;
  	}

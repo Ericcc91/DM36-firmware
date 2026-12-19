@@ -173,20 +173,31 @@ edit('core/ui/ui_svc_storage.c', [
 ])
 
 # ---- the UI: run what a button was assigned ----
+# The UI task sends the key itself (as it does the radio's own keys): ui_app_key from inside ui_app_tick would put the
+# tick's frame under the key's deepest call chain, and the stack check refuses that
 edit('core/ui/ui_app.c', [
 	('static bool emergency_key(const input_event_t *ev)\n',
 	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n'
-	 '// A speaker-mic button runs what Settings > Bluetooth assigned it, as the radio\'s own key would. A few a pass; a\n'
-	 '// locked radio takes only Key lock\n'
-	 'static void bt_accessory_keys(void)\n{\n'
-	 '\tfor (uint8_t i = 0; i < 4; i++) {\n'
-	 '\t\tuint8_t action = ui_svc_bluetooth_key();\n'
-	 '\t\tif (action == ACT_NONE || (ui_st.locked && action != ACT_LOCK)) {\n\t\t\tcontinue;\n\t\t}\n'
-	 '\t\tinput_event_t ev = { .action = action, .gesture = GESTURE_PRESS, .value = 0, .injected = true };\n'
-	 '\t\tui_app_key(&ev);\n\t}\n}\n#endif\n\n'
+	 '// The next speaker-mic button press as a key event, from what Settings > Bluetooth assigned it. A locked radio takes\n'
+	 '// only Key lock\n'
+	 'bool ui_app_bt_key(input_event_t *ev)\n{\n'
+	 '\tuint8_t action = ui_svc_bluetooth_key();\n'
+	 '\tif (action == ACT_NONE || (ui_st.locked && action != ACT_LOCK)) {\n\t\treturn false;\n\t}\n'
+	 '\tev->action = action;\n\tev->gesture = GESTURE_PRESS;\n\tev->value = 0;\n\tev->injected = true;\n\treturn true;\n}\n#endif\n\n'
 	 'static bool emergency_key(const input_event_t *ev)\n'),
-	('\tui_svc_keys_poll();\n',
-	 '\tui_svc_keys_poll();\n#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n\tbt_accessory_keys();\n#endif\n'),
+])
+edit('core/ui/ui_app.h', [
+	('void ui_app_key(const input_event_t *ev);\n',
+	 'void ui_app_key(const input_event_t *ev);\n'
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n'
+	 'bool ui_app_bt_key(input_event_t *ev);\t// a speaker-mic button press to send to ui_app_key, if one is waiting\n#endif\n'),
+])
+edit('core/ui/ui.c', [
+	('\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n\t\t// The graph takes',
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n'
+	 '\t\tif (ui_app_bt_key(&ev)) {\t// a speaker-mic button\n'
+	 '\t\t\tset_backlight(ui_app_brightness());\n\t\t\tui_app_key(&ev);\n\t\t\tdirty = true;\n\t\t}\n#endif\n'
+	 '\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n\t\t// The graph takes'),
 ])
 
 # ---- the menu ----
