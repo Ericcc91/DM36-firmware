@@ -551,6 +551,9 @@ def main():
 	# The accessory's real button messages (+HFREQ, +ADATA frames), read as frames so a button press cannot fault the session
 	run('python3', PATCH_DIR / 'bluetooth-buttons.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-buttons-tests.patch', cwd=tree)
+	# Assign a radio function to each speaker-mic button (B1, B2, B3, emergency; short and long)
+	run('python3', PATCH_DIR / 'bluetooth-keys.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-keys-tests.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
