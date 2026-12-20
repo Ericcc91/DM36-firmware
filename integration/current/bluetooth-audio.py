@@ -193,4 +193,11 @@ edit('drivers/bt/atmodule/atmodule.c', [
 	 '\tif (s->state == ATMODULE_STARTING) {\n\t\treturn false;\n\t}\n\ts->why = \'U\';\n\tatmodule_fault(s, now);\n\treturn true;'),
 	('\t\tif (s->pending) {\n\t\t\tatmodule_fault(s, now);', '\t\tif (s->pending) {\n\t\t\ts->why = \'D\';\n\t\t\tatmodule_fault(s, now);'),
 ])
+# ---- a NUL before the module says +READY is line noise, not a fault (the photo: the first byte it sent was 00) ----
+edit('drivers/bt/atmodule/atmodule.c', [
+	('\t\t} else if (b == 0 || b == \'\\n\' || s->line_len == 128 ||',
+	 '\t\t} else if (b == 0 && s->line_len == 0 && s->state == ATMODULE_STARTING) {\n'
+	 '\t\t\ts->counts.unknown++;\t// the module drives its line while it starts: skipped until +READY, as the UART errors are\n'
+	 '\t\t} else if (b == 0 || b == \'\\n\' || s->line_len == 128 ||'),
+])
 print('bluetooth audio test applied')

@@ -1,5 +1,5 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..699c25e 100644
+index f5a187a..a3f3299 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
 @@ -221,6 +221,21 @@ static void buttons(void)
@@ -24,7 +24,7 @@ index f5a187a..699c25e 100644
  	// the buttons the radio can assign a function to: B1, B2, B3 (FN3, FN2, FN1) and Emergency, short and long
  	while (atmodule_key_pop(&s)) {}
  	frame("C:FN3=P", 7); frame("C:FN3=R", 7); frame("+PTT=P", 6); frame("C:VP*\0", 6); frame("C:SP*", 5); frame("C:SR*", 5);
-@@ -243,6 +258,16 @@ static void buttons(void)
+@@ -243,6 +258,21 @@ static void buttons(void)
  	frame("C:FN3=LONG", 10); atmodule_fault(&s, now); assert(atmodule_key_pop(&s) == 0); cases++;	// a lost link forgets them
  	// a new module session starts with no button event
  	atmodule_disable(&s, now); assert(atmodule_enable(&s, now)); assert(s.acc[0] == 0); cases++;
@@ -36,6 +36,11 @@ index f5a187a..699c25e 100644
 +	assert(strncmp(s.raw[(s.raw_at + 1) % 3], "x ", 2) == 0 && strstr(s.raw[(s.raw_at + 1) % 3], "2B414748463A310A") != NULL); cases++;
 +	init(); identify(); tick(5000); tick(1); assert(s.state == ATMODULE_IDLE); feed("+DAT"); tick(6000);
 +	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!T ", 3) == 0 && strstr(s.raw[(s.raw_at + 2) % 3], "+DAT") != NULL); cases++;
++	// the module drives zeros before +READY: skipped; a zero later is still a fault
++	init(); assert(s.state == ATMODULE_STARTING);
++	{ static const uint8_t z[3] = { 0, 0, 0 }; atmodule_feed(&s, z, 3, now); assert(s.state == ATMODULE_STARTING && s.counts.malformed == 0); cases++;
++	  identify(); tick(0); assert(s.state == ATMODULE_IDLE); cases++;
++	  atmodule_feed(&s, z, 1, now); assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!B ", 3) == 0); cases++; }
 +	init(); identify(); errors = 1; tick(1);
 +	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!U ", 3) == 0); cases++;
  }
