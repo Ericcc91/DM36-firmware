@@ -185,7 +185,11 @@ edit('drivers/bt/atmodule/atmodule.c', [
 	 '\tx[30] = 0;\n'
 	 '\tlog_line(s, x);\n\tlog_line(s, t);\n\ts->why = 0;\n}\n\n'
 	 'void atmodule_fault(atmodule_t *s, uint32_t now)\n{\n\tif (s->state != ATMODULE_FAULT && s->state != ATMODULE_DISABLED) {\n\t\tfault_note(s);\n\t}\n'),
-	('static void bad(atmodule_t *s, uint32_t now)\n{\n', 'static void bad(atmodule_t *s, uint32_t now)\n{\n\ts->why = \'B\';\n'),
+	('static void bad(atmodule_t *s, uint32_t now)\n{\n',
+	 'static void bad(atmodule_t *s, uint32_t now)\n{\n'
+	 '\tif (s->state == ATMODULE_STARTING) {\n'
+	 '\t\ts->counts.malformed++;\n\t\ts->line_len = 0;\t// a module that is starting drives its line with noise until +READY: skipped\n\t\treturn;\n\t}\n'
+	 '\ts->why = \'B\';\n'),
 	('\t\ts->last_rx = now;\n', '\t\ts->last_rx = now;\n\t\ts->last[s->last_at++ & 31u] = b;\n'),
 	('\t\ts->counts.timeouts++;\n\t\tatmodule_fault(s, now);\n\t}\n\tfor (size_t i = 0;', '\t\ts->counts.timeouts++;\n\t\ts->why = \'T\';\n\t\tatmodule_fault(s, now);\n\t}\n\tfor (size_t i = 0;'),
 	('\t\ts->counts.timeouts++;\n\t\tatmodule_fault(s, now);\n\t\treturn;\n\t}\n\tuint8_t buf[64]', '\t\ts->counts.timeouts++;\n\t\ts->why = \'T\';\n\t\tatmodule_fault(s, now);\n\t\treturn;\n\t}\n\tuint8_t buf[64]'),
@@ -199,5 +203,15 @@ edit('drivers/bt/atmodule/atmodule.c', [
 	 '\t\t} else if (b == 0 && s->line_len == 0 && s->state == ATMODULE_STARTING) {\n'
 	 '\t\t\ts->counts.unknown++;\t// the module drives its line while it starts: skipped until +READY, as the UART errors are\n'
 	 '\t\t} else if (b == 0 || b == \'\\n\' || s->line_len == 128 ||'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('void atmodule_feed(atmodule_t *s, const uint8_t *buf, size_t len, uint32_t now)\n{\n\tif (active(s)) {\n\t\tadata_stall(s, now);\n\t}\n',
+	 '// Noise from a module that is starting (the photos: 00 bytes, then FF FE FF FF 80 02 44 80 00) is a partial line that\n'
+	 '// never ends: dropped at the receive time-out, not a fault\n'
+	 'static void starting_noise(atmodule_t *s, uint32_t now)\n{\n'
+	 '\tif (s->state == ATMODULE_STARTING && s->line_len != 0 && now - s->last_rx >= s->module->profile->rx_ms) {\n\t\ts->line_len = 0;\n\t}\n}\n\n'
+	 'void atmodule_feed(atmodule_t *s, const uint8_t *buf, size_t len, uint32_t now)\n{\n\tif (active(s)) {\n\t\tadata_stall(s, now);\n\t\tstarting_noise(s, now);\n\t}\n'),
+	('\tadata_stall(s, now);\n\tif (((s->line_len || s->payload_len)',
+	 '\tadata_stall(s, now);\n\tstarting_noise(s, now);\n\tif (((s->line_len || s->payload_len)'),
 ])
 print('bluetooth audio test applied')
