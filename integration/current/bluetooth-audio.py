@@ -214,4 +214,27 @@ edit('drivers/bt/atmodule/atmodule.c', [
 	('\tadata_stall(s, now);\n\tif (((s->line_len || s->payload_len)',
 	 '\tadata_stall(s, now);\n\tstarting_noise(s, now);\n\tif (((s->line_len || s->payload_len)'),
 ])
+# ---- a module that changes its audio setting may restart or glitch its serial line: for a few seconds after an audio
+# command a line error, noise or a partial line is dropped, and a fresh +READY re-identifies it ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('D disconnect mid-command\n', 'D disconnect mid-command\n\tbool settle;\t// an audio command went out: the module may restart, so line noise is skipped for a while\n\tuint32_t settle_until;\n'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('static void bad(atmodule_t *s, uint32_t now)\n{\n\tif (s->state == ATMODULE_STARTING) {\n',
+	 'static bool settling(atmodule_t *s, uint32_t now)\n{\n'
+	 '\tif (!s->settle) {\n\t\treturn false;\n\t}\n'
+	 '\tif ((int32_t)(now - s->settle_until) >= 0) {\n\t\ts->settle = false;\n\t\treturn false;\n\t}\n'
+	 '\treturn true;\n}\n\n'
+	 'static void bad(atmodule_t *s, uint32_t now)\n{\n\tif (s->state == ATMODULE_STARTING || settling(s, now)) {\n'),
+	('\tif (s->state == ATMODULE_STARTING) {\n\t\treturn false;\n\t}\n\ts->why = \'U\';',
+	 '\tif (s->state == ATMODULE_STARTING) {\n\t\treturn false;\n\t}\n'
+	 '\tif (settling(s, now)) {\n\t\ts->line_len = s->payload_len = s->payload_at = 0;\n\t\ts->adata_frame = false;\n\t\treturn false;\n\t}\n'
+	 '\ts->why = \'U\';'),
+	('b == 0 && s->line_len == 0 && s->state == ATMODULE_STARTING)', 'b == 0 && s->line_len == 0 && (s->state == ATMODULE_STARTING || settling(s, now)))'),
+	('\tif (s->state == ATMODULE_STARTING && s->line_len != 0 &&', '\tif ((s->state == ATMODULE_STARTING || settling(s, now)) && s->line_len != 0 &&'),
+	('\ts->since = now;\n\ts->state = ATMODULE_STARTING;\n\treturn true;', '\ts->since = now;\n\ts->settle = false;\n\ts->state = ATMODULE_STARTING;\n\treturn true;'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('\t\t\tctl_pos++;\n\t\t\taudio_next = now + 250u;\n', '\t\t\tctl_pos++;\n\t\t\taudio_next = now + 250u;\n\t\t\tstate.settle = true;\t// the module may restart after this command\n\t\t\tstate.settle_until = now + 4000u;\n'),
+])
 print('bluetooth audio test applied')
