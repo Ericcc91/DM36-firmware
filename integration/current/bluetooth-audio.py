@@ -237,4 +237,24 @@ edit('drivers/bt/atmodule/atmodule.c', [
 edit('drivers/bt/atmodule/atmodule_stream.c', [
 	('\t\t\tctl_pos++;\n\t\t\taudio_next = now + 250u;\n', '\t\t\tctl_pos++;\n\t\t\taudio_next = now + 250u;\n\t\t\tstate.settle = true;\t// the module may restart after this command\n\t\t\tstate.settle_until = now + 4000u;\n'),
 ])
+# ---- Connect last: the link setting drops the mic and blocks scanning, so reconnect to the remembered address ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('#define ATMODULE_AUDIO_SEQS 9', '#define ATMODULE_AUDIO_SEQS 10'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('"AT+AUDIO=1", "AT+AUDIO=0", "AT+AGHF?",\n', '"AT+AUDIO=1", "AT+AUDIO=0", "AT+AGHF?", "AT+CONN=",\n'),
+	('\t{ 10, 0xff },\n', '\t{ 10, 0xff }, { 11, 0xff },\t// ask the link, connect to the last address (the caller adds it)\n'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static bool send_stop(void)\n',
+	 '// "AT+CONN=" in an audio sequence stands for a connect to the last address the UI asked for\n'
+	 'static const char *audio_text(const char *c, char *buf, size_t n)\n{\n'
+	 '\tif (strcmp(c, "AT+CONN=") == 0) {\n\t\tsnprintf(buf, n, "AT+CONN=%s", ctl_mac);\n\t\treturn buf;\n\t}\n\treturn c;\n}\n\n'
+	 'static bool send_stop(void)\n'),
+	('atmodule_control(&state, c)) {\n\t\t\tctl_pos++;', 'atmodule_control(&state, audio_text(c, cmd, sizeof cmd))) {\n\t\t\tctl_pos++;'),
+	('atmodule_audio_cmd(seq, 0) == NULL) {\n\t\treturn false;', 'atmodule_audio_cmd(seq, 0) == NULL ||\n\t    (seq == 9 && ctl_mac[0] == 0)) {\n\t\treturn false;'),
+])
+edit('core/ui/ui_menus.c', [
+	('{ TRN(BT_AUDIO_ASK_LINK, "Ask link"), "AGHF?" },\n};', '{ TRN(BT_AUDIO_ASK_LINK, "Ask link"), "AGHF?" }, { TRN(BT_AUDIO_CONNECT_LAST, "Connect last"), "AT+CONN" },\n};'),
+])
 print('bluetooth audio test applied')
