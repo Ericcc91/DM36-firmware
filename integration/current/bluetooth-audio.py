@@ -278,4 +278,21 @@ edit('drivers/bt/atmodule/atmodule_stream.c', [
 	 '\t\t\trecover--;\n\t\t\tstate.keep_log = true;\n\t\t\tatmodule_enable(&state, clock_ms());\n\t\t}\n'
 	 '\t\treported_state = state.state;\n\t\tif (was != state.state) {'),
 ])
+# ---- probe rows: each setting off on its own, and a few speaker gains, to find what silences the mic and what sets its volume ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('#define ATMODULE_AUDIO_SEQS 10', '#define ATMODULE_AUDIO_SEQS 16'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('"AT+AGHF?", "AT+CONN=",\n', '"AT+AGHF?", "AT+CONN=", "AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31",\n'),
+	('{ 10, 0xff }, { 11, 0xff },\t// ask the link, connect to the last address (the caller adds it)\n',
+	 '{ 10, 0xff }, { 11, 0xff },\t// ask the link, connect to the last address (the caller adds it)\n'
+	 '\t{ 5, 0xff }, { 7, 0xff }, { 9, 0xff }, { 12, 0xff }, { 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n'),
+])
+edit('core/ui/ui_menus.c', [
+	('{ TRN(BT_AUDIO_CONNECT_LAST, "Connect last"), "AT+CONN" },\n};',
+	 '{ TRN(BT_AUDIO_CONNECT_LAST, "Connect last"), "AT+CONN" },\n'
+	 '\t{ TRN(BT_AUDIO_MIC_OFF, "Mic off"), "MICEN=0" }, { TRN(BT_AUDIO_SPK_OFF, "Speaker off"), "SPKEN=0" },\n'
+	 '\t{ TRN(BT_AUDIO_AUDIO_OFF, "Audio off"), "AUDIO=0" }, { TRN(BT_AUDIO_SPKG_5, "Speaker gain 5"), "SPKGAIN=5" },\n'
+	 '\t{ TRN(BT_AUDIO_SPKG_15, "Speaker gain 15"), "SPKGAIN=15" }, { TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n};'),
+])
 print('bluetooth audio test applied')
