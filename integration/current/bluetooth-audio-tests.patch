@@ -1,5 +1,5 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..df5c425 100644
+index f5a187a..395bde8 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
 @@ -221,6 +221,22 @@ static void buttons(void)
@@ -59,6 +59,26 @@ index f5a187a..df5c425 100644
  }
  static void partitions(void)
  {
+@@ -366,6 +409,19 @@ static void adapter(void)
+ 	assert(atmodule_stream.write(&b,1)==1);
+ 	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
+ 	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
++	// a module that stays silent after an audio command faults, and its session is restarted: twice, then it stays down
++	assert(atmodule_stream_audio(0)); now += 300; atmodule_stream.wait_rx(0);
++	for (int round = 0; round < 3; round++) {
++		memcpy(input, "+READY\r\n", 8); in_len = 8; in_at = 0; atmodule_stream.wait_rx(0);
++		assert(atmodule_stream_state() == ATMODULE_IDENTIFYING);
++		now += 3000; atmodule_stream.wait_rx(0);	// no +VER: time-out
++		if (round < 2) {
++			assert(atmodule_stream_state() == ATMODULE_STARTING); cases++;
++			now += 40; atmodule_stream.wait_rx(0);	// the module is powered again
++		} else {
++			assert(atmodule_stream_state() == ATMODULE_FAULT); cases++;
++		}
++	}
+ 	atmodule_stream_bind(NULL,NULL,NULL); assert(!power && !atmodule_stream.start()); cases++;
+ 	assert(atmodule_stream_state() == ATMODULE_DISABLED);
+ }
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
 index e047d00..46ca4ec 100644
 --- a/tests/host/sim/ui_sim.c

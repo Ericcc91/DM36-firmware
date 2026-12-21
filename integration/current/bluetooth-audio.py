@@ -257,4 +257,25 @@ edit('drivers/bt/atmodule/atmodule_stream.c', [
 edit('core/ui/ui_menus.c', [
 	('{ TRN(BT_AUDIO_ASK_LINK, "Ask link"), "AGHF?" },\n};', '{ TRN(BT_AUDIO_ASK_LINK, "Ask link"), "AGHF?" }, { TRN(BT_AUDIO_CONNECT_LAST, "Connect last"), "AT+CONN" },\n};'),
 ])
+# ---- the module can also stay silent after an audio command (the photo: a time-out, the last bytes all 00): restart its
+# session by itself, twice at most, the way switching Host port off and on does ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('\tuint32_t settle_until;\n', '\tuint32_t settle_until;\n\tbool keep_log;\t// the next enable keeps the module log: a restart after a fault must not erase the fault note\n'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('\ts->device_count = s->raw_at = s->raw_count = 0;\n',
+	 '\ts->device_count = 0;\n\tif (!s->keep_log) {\n\t\ts->raw_at = s->raw_count = 0;\n\t}\n\ts->keep_log = false;\n'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static uint32_t audio_next;\t// the next audio command goes out at this time\n',
+	 'static uint32_t audio_next;\t// the next audio command goes out at this time\n'
+	 'static uint8_t recover;\t// restarts left after a fault that follows an audio command\n'
+	 'static uint32_t recover_until;\n'),
+	('\t\t\tstate.settle = true;\t// the module may restart after this command\n',
+	 '\t\t\tstate.settle = true;\t// the module may restart after this command\n\t\t\trecover = 2;\n\t\t\trecover_until = now + 15000u;\n'),
+	('\t\treported_state = state.state;\n\t\tif (was != state.state) {',
+	 '\t\tif (state.state == ATMODULE_FAULT && recover != 0 && (int32_t)(clock_ms() - recover_until) < 0) {\n'
+	 '\t\t\trecover--;\n\t\t\tstate.keep_log = true;\n\t\t\tatmodule_enable(&state, clock_ms());\n\t\t}\n'
+	 '\t\treported_state = state.state;\n\t\tif (was != state.state) {'),
+])
 print('bluetooth audio test applied')
