@@ -613,68 +613,43 @@ edit('core/ui/ui_svc_radio.c', [
 	('\t(void)input_inject_ptt(down, 0);', '\t(void)input_inject_ptt(down, INPUT_PTT_ACCESSORY_MS);'),
 ])
 
-# ---- Mic source test: while the mic's PTT is held, try the audio chip's other mic inputs (a probe; reverts on release) ----
-# Flag: w2_extras bits 4-6 (0 radio mic, 1 try MIC2, 2 try line in, 3 pin 0x38 high, 4 pin 0x52 high, 5 both)
-edit('core/settings/settings.h', [
-	('void settings_set_bt_ptt(bool on, uint32_t now_ms);',
-	 'void settings_set_bt_ptt(bool on, uint32_t now_ms);\nuint8_t settings_bt_micsrc(void);\t// Bluetooth: mic input trial while the mic keys the radio, 0 = none\nvoid settings_set_bt_micsrc(uint8_t v, uint32_t now_ms);'),
+# ---- Bluetooth mic voice into transmit (bench result: pin 0x52 high routes the mic's voice, with the audio link open) ----
+# While the mic's PTT keys the radio and the module's audio link is open, pin 0x52 goes high; it is low at every other time. In
+# On receive mode the key press also opens the audio link, which closes again a moment after the release
+edit('drivers/bt/atmodule/atmodule.h', [
+	('bool atmodule_stream_ptt(void);',
+	 'bool atmodule_stream_ptt(void);\nbool atmodule_stream_audio_open(void);\t// the audio link has been opened and not closed since'),
 ])
-edit('core/settings/settings.c', [
-	('settings_t *settings_begin(void)\n{',
-	 'uint8_t settings_bt_micsrc(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tuint8_t v = (uint8_t)((live.w2_extras >> 4) & 7u);\n\tstorage_quick_unlock();\n\treturn v > 5 ? 0 : v;\n}\n\n'
-	 'void settings_set_bt_micsrc(uint8_t v, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
-	 '\tst->w2_extras = (uint8_t)((st->w2_extras & ~0x70u) | ((unsigned)(v > 5 ? 0 : v) << 4));\n\tsettings_end(now_ms);\n}\n\n'
-	 'settings_t *settings_begin(void)\n{'),
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('bool atmodule_stream_ptt(void)\n{\n\treturn bound && state.peer[0] != 0 && state.ptt_down;\n}\n',
+	 'bool atmodule_stream_ptt(void)\n{\n\treturn bound && state.peer[0] != 0 && state.ptt_down;\n}\n\nbool atmodule_stream_audio_open(void)\n{\n\treturn bound && state.peer[0] != 0 && pol_on;\n}\n'),
 ])
 edit('core/ui/ui_svc.h', [
-	('\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n',
-	 '\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n\tUI_SET_BT_MICSRC,\t// mic input trial while the mic keys the radio: 0 none, 1 MIC2, 2 line in, 3 to 5 two spare outputs of the stock firmware high\n'),
+	('void radio_bt_mic_source_placeholder(void);', ''),
+]) if False else None
+edit('core/ui/ui_svc.h', [
 	('void radio_accessory_ptt(bool down);',
-	 'void radio_bt_mic_source(uint8_t trial);\t// the audio chip\'s mic input trial (0 = the radio\'s own mic); the board\'s\nvoid radio_accessory_ptt(bool down);'),
+	 'void radio_bt_mic_select(bool bt);\t// the transmit audio comes from the Bluetooth mic (true) or the radio\'s own mic; the board\'s\nvoid radio_accessory_ptt(bool down);'),
 ])
 edit('core/ui/ui_svc_stub.c', [
 	('WEAK void radio_accessory_ptt(bool down) { (void)down; }',
-	 'WEAK void radio_accessory_ptt(bool down) { (void)down; }\nWEAK void radio_bt_mic_source(uint8_t trial) { (void)trial; }'),
+	 'WEAK void radio_accessory_ptt(bool down) { (void)down; }\nWEAK void radio_bt_mic_select(bool bt) { (void)bt; }'),
 ])
 edit('core/ui/ui_svc_storage.c', [
-	('\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n',
-	 '\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n\tcase UI_SET_BT_MICSRC:\n\t\treturn settings_bt_micsrc();\n'),
-	('\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n',
-	 '\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n\tcase UI_SET_BT_MICSRC:\n\t\tsettings_set_bt_micsrc((uint8_t)value, hal_millis());\n\t\treturn true;\n'),
 	('\tstatic bool muted, ptt_en, keyed;\n',
-	 '\tstatic bool muted, ptt_en, keyed;\n\tstatic uint8_t trial, applied;\n'),
-	('\t\tptt_en = settings_bt_ptt();\n',
-	 '\t\tptt_en = settings_bt_ptt();\n\t\ttrial = settings_bt_micsrc();\n'),
+	 '\tstatic bool muted, ptt_en, keyed, bt_mic;\n'),
 	('\t\tradio_accessory_ptt(want);\n\t}\n',
 	 '\t\tradio_accessory_ptt(want);\n\t}\n'
-	 '\t{\t// the mic input trial holds only while the mic keys the radio; the transmit set-up may rewrite the chip, so it is repeated\n'
-	 '\t\tuint8_t t = keyed ? trial : 0;\n'
-	 '\t\tif (t != 0 || applied != 0) {\n\t\t\tradio_bt_mic_source(t);\n\t\t\tapplied = t;\n\t\t}\n\t}\n'),
+	 '\tbool src = keyed && atmodule_stream_audio_open();\t// the Bluetooth mic feeds the transmitter only with its audio link open\n'
+	 '\tif (src != bt_mic) {\n\t\tbt_mic = src;\n\t\tradio_bt_mic_select(src);\n\t}\n'),
+	('(cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving);',
+	 '(cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving || keyed);'),
 ])
 edit('boards/dm32/radio_dm32.c', [
 	('void radio_speaker_mute(bool on)\n{',
-	 '// A probe: how a Bluetooth mic voice reaches the transmitter is not known. trial 1 powers the audio chip MIC2 and selects\n'
-	 '// it, 2 selects its line input, 3 / 4 / 5 drive pin 0x38 / 0x52 / both high (the stock firmware starts both low and our\n'
-	 '// start-up does too); 0 puts everything back. Only called while the mic keys the radio\n'
-	 'void radio_bt_mic_source(uint8_t trial)\n{\n\tstatic bool saved;\n\tstatic uint8_t mic2, adc;\n\tuint32_t s = hrc_irq_save();\n'
-	 '\tif (trial != 1 && trial != 2) {\n\t\tif (saved) {\n\t\t\tuint8_t cur = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n'
-	 '\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_MIC2, mic2);\n'
-	 '\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_ADC, (uint8_t)((cur & 0x80u) | (adc & 0x7Fu)));\n\t\t\tsaved = false;\n\t\t}\n'
-	 '\t} else {\n\t\tif (!saved) {\n\t\t\tmic2 = hrc7000_codec_rd(&modem, C7_CODEC_CR_MIC2);\n\t\t\tadc = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n\t\t\tsaved = true;\n\t\t}\n'
-	 '\t\tuint8_t cur = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n'
-	 '\t\tif (trial == 1) {\n\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_MIC2, 0x00);\n\t\t}\n'
-	 '\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_ADC, (uint8_t)((cur & ~3u) | (trial == 1 ? 1u : 2u)));\n\t}\n'
-	 '\thrc_pin_write(0x38, trial == 3 || trial == 5);\n\thrc_pin_write(0x52, trial == 4 || trial == 5);\n'
-	 '\thrc_irq_restore(s);\n}\n\nvoid radio_speaker_mute(bool on)\n{'),
-])
-edit('core/ui/ui_menus.c', [
-	('static const int16_t v_btaudio[] = { 0, 1, 2 };',
-	 'static const int16_t v_btmicsrc[] = { 0, 1, 2, 3, 4, 5 };\n'
-	 'static const tr_id_t n_btmicsrc[] = { TRN(BT_MICSRC_RADIO, "Radio mic"), TRN(BT_MICSRC_MIC2, "Try MIC2"), TRN(BT_MICSRC_LINE, "Try line in"), TRN(BT_MICSRC_PIN38, "Try pin 38"), TRN(BT_MICSRC_PIN52, "Try pin 52"), TRN(BT_MICSRC_BOTH, "Try pins 38+52") };\n'
-	 'static const int16_t v_btaudio[] = { 0, 1, 2 };'),
-	('UI_SET_BT_PTT, v_btptt, n_btptt),\n};',
-	 'UI_SET_BT_PTT, v_btptt, n_btptt),\n\tLIST(TRN(SET_ROW_BT_MIC_SOURCE, "Mic source test"), "mic input source test codec bluetooth", UI_SET_BT_MICSRC, v_btmicsrc, n_btmicsrc),\n};'),
-	('s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_PTT || s->id == UI_SET_BT_MICSRC || (s->id >= UI_SET_BT_KEY_FIRST'),
+	 '// Pin 0x52 high takes the transmit audio from the Bluetooth module\'s mic output instead of the radio\'s own mic (bench result\n'
+	 '// on the DM-36). The stock firmware starts it low, and so does board_io_init\n'
+	 'void radio_bt_mic_select(bool bt)\n{\n\thrc_pin_write(0x52, bt);\n}\n\nvoid radio_speaker_mute(bool on)\n{'),
 ])
 
 print('bluetooth audio test applied')
