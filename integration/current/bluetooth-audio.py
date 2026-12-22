@@ -669,4 +669,63 @@ edit('boards/dm32/radio_dm32.c', [
 	 'void radio_bt_mic_select(bool bt)\n{\n\tbt_mic_want = bt;\n\tbt_mic_pin();\n}\n'),
 ])
 
+# ---- Mic switch delay and a quiet mic speaker while you talk ----
+# Pin 0x52 (and the mic speaker's silence) waits this long after the transmitter keys, so the whole talk permit tone gets
+# through (the Bluetooth link adds delay of its own). While the Bluetooth mic feeds the transmitter its speaker gain is 0, so
+# its speaker doesn't hiss while you talk; the volume comes back when the transmission ends.
+# Stored in settings_t's unused reserved_pin[0]: 0 = the default 300 ms, n = (n - 1) * 50 ms
+edit('core/settings/settings.h', [
+	('\tuint8_t reserved_pin[2];',
+	 '\tuint8_t bt_mic_delay;\t// Settings > Bluetooth > Mic switch delay: 0 = the default 300 ms, n = (n - 1) * 50 ms\n\tuint8_t reserved_pin;'),
+	('void settings_set_bt_ptt(bool on, uint32_t now_ms);',
+	 'void settings_set_bt_ptt(bool on, uint32_t now_ms);\nuint16_t settings_bt_mic_delay(void);\t// Bluetooth: ms after the transmitter keys before the speaker mic takes over\nvoid settings_set_bt_mic_delay(uint16_t ms, uint32_t now_ms);'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'uint16_t settings_bt_mic_delay(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tuint8_t v = live.bt_mic_delay;\n\tstorage_quick_unlock();\n\treturn v == 0 || v > 41 ? 300u : (uint16_t)((v - 1u) * 50u);\n}\n\n'
+	 'void settings_set_bt_mic_delay(uint16_t ms, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
+	 '\tst->bt_mic_delay = (uint8_t)((ms > 2000u ? 2000u : ms) / 50u + 1u);\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n',
+	 '\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n\tUI_SET_BT_MICDELAY,\t// ms after the transmitter keys before the speaker mic takes over\n'),
+	('void radio_bt_mic_select(bool bt);',
+	 'int32_t radio_tx_age_ms(void);\t// ms since the transmitter keyed, -1 when it is not keyed; the board\'s\nvoid radio_bt_mic_select(bool bt);'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void radio_bt_mic_select(bool bt) { (void)bt; }',
+	 'WEAK void radio_bt_mic_select(bool bt) { (void)bt; }\nWEAK int32_t radio_tx_age_ms(void) { return -1; }'),
+])
+edit('boards/dm32/radio_dm32.c', [
+	('static volatile bool bt_mic_want;',
+	 'static uint32_t tx_start_ms;\t// when the transmitter keyed\nstatic volatile bool bt_mic_want;'),
+	('\ttransmitting = true;\n\tbt_mic_pin();\n',
+	 '\ttransmitting = true;\n\ttx_start_ms = hal_millis();\n\tbt_mic_pin();\n'),
+	('void radio_bt_mic_select(bool bt)\n{',
+	 'int32_t radio_tx_age_ms(void)\n{\n\treturn transmitting ? (int32_t)(hal_millis() - tx_start_ms) : -1;\n}\n\nvoid radio_bt_mic_select(bool bt)\n{'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n\tcase UI_SET_BT_MICDELAY:\n\t\treturn settings_bt_mic_delay();\n'),
+	('\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n\tcase UI_SET_BT_MICDELAY:\n\t\tsettings_set_bt_mic_delay((uint16_t)(value < 0 ? 0 : value), hal_millis());\n\t\treturn true;\n'),
+	('\tstatic bool muted, ptt_en, keyed, bt_mic;\n', '\tstatic bool muted, ptt_en, keyed, bt_mic;\n\tstatic uint16_t mic_delay = 300;\n'),
+	('\t\tptt_en = settings_bt_ptt();\n', '\t\tptt_en = settings_bt_ptt();\n\t\tmic_delay = settings_bt_mic_delay();\n'),
+	('\tbool src = keyed && atmodule_stream_audio_open();',
+	 '\tint32_t age = keyed ? radio_tx_age_ms() : -1;\n\tbool src = age >= (int32_t)mic_delay && atmodule_stream_audio_open();'),
+	('(cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving || keyed);',
+	 'src ? 0 : (cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving || keyed);'),
+])
+edit('core/ui/ui_menus.c', [
+	('static const int16_t v_btaudio[] = { 0, 1, 2 };',
+	 'static const int16_t v_btdelay[] = { 0, 100, 200, 300, 400, 500, 750, 1000 };\n'
+	 'static const tr_id_t n_btdelay[] = { TRN(BT_DELAY_0, "0 ms"), TRN(BT_DELAY_100, "100 ms"), TRN(BT_DELAY_200, "200 ms"), TRN(BT_DELAY_300, "300 ms"),\n'
+	 '\tTRN(BT_DELAY_400, "400 ms"), TRN(BT_DELAY_500, "500 ms"), TRN(BT_DELAY_750, "750 ms"), TRN(BT_DELAY_1000, "1000 ms") };\n'
+	 'static const int16_t v_btaudio[] = { 0, 1, 2 };'),
+	('UI_SET_BT_PTT, v_btptt, n_btptt),\n};',
+	 'UI_SET_BT_PTT, v_btptt, n_btptt),\n\tLIST(TRN(SET_ROW_BT_MIC_DELAY, "Mic switch delay"), "mic switch delay talk permit tone bluetooth speaker", UI_SET_BT_MICDELAY, v_btdelay, n_btdelay),\n};'),
+	('s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_PTT || s->id == UI_SET_BT_MICDELAY || (s->id >= UI_SET_BT_KEY_FIRST'),
+])
+
 print('bluetooth audio test applied')
