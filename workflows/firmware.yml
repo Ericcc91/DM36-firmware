@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 lyra XE1POC
+name: DM36 bring-up
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install C-SKY toolchain
+        run: |
+          set -eu
+          image=ghcr.io/radiofoundry/rfoundry-csky-gcc14@sha256:dde69b4d359c1371300c19dbc94586ce0f47dac4dd84f0cbae43920240977e97
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p toolchain
+          docker cp "$container:/opt/csky-elf/." toolchain/
+          toolchain/bin/csky-elf-gcc --version
+      - name: Build DM36 firmware
+        run: python3 tools/build_current.py --board dm36 --jobs 4
+
+      - name: Check Phase 2 release packaging
+        run: python3 -m unittest discover -s tests -p test_package_p25_phase2.py
+
+      - name: Build and package experimental P25 Phase 2
+        run: |
+          TREE=build/p25-phase2
+          python3 tools/build_current.py --board dm36 --tree "$TREE" --p25-phase2 --jobs 4
+          git -C "$TREE" fetch -q --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
+          cd "$TREE"
+          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- RFOUNDRY_PRESET=custom CONFIG_P25=y CONFIG_P25_TRUNK=y CONFIG_DMR_REPLAY=n CONFIG_AIR_RAW=n CONFIG_NET_HTTP=n CONFIG_SFR=n CONFIG_DSTAR=n CONFIG_M17=n CONFIG_MDC1200=y CONFIG_MONITOR_SCAN=y CONFIG_CW=y CONFIG_SATELLITE_TLE=n"
+          python3 tools/release.py --board dm36 --version "${GITHUB_SHA:0:8}-p25p2" --git "$GITHUB_SHA"
+          python3 "$GITHUB_WORKSPACE/tools/package_p25_phase2.py" --source dist --out dist \
+            --board dm36 --git "$GITHUB_SHA"
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - name: Test P25 Phase 2 grants and receive acquisition
+        working-directory: build/p25-phase2/tests/host
+        run: |
+          make -j4 p25TrunkTest radioCoreTestP25T phase2ReceiveGateTest hrc7000AirTest
+          ./p25TrunkTest
+          ./radioCoreTestP25T
+          ./phase2ReceiveGateTest
+          ./hrc7000AirTest
+
+      - name: Keep experimental P25 Phase 2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: p25-phase2-dm36
+          path: build/p25-phase2/dist/
+          if-no-files-found: error
+      - name: Check the DMR and FM preset
+        run: python3 tools/build_current.py --board dm36 --tree build/dm36-lean --variant dmr-fm --jobs 4
+      - name: Check Frequency Scan and Morse opt-outs
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            BUILD=build/dm36-no-receive-tools CONFIG_DSTAR=y CONFIG_M17=y CONFIG_MDC1200=y \
+            CONFIG_MONITOR_SCAN=n CONFIG_CW=n CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
+      - name: Build with Bluetooth disabled
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            BUILD=build/dm36-no-bluetooth CONFIG_BT_MODULE_TRANSPORT=n CONFIG_DSTAR=y CONFIG_M17=y \
+            CONFIG_MDC1200=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
+      - name: Build D-STAR with transmit EQ disabled
+        run: |
+          make -C build/dm36 -j4 BOARD=dm36 CROSS="$GITHUB_WORKSPACE/toolchain/bin/csky-elf-" \
+            BUILD=build/dm36-no-dstar-tx-eq CONFIG_DSTAR=y CONFIG_DSTAR_TX_EQ=n CONFIG_M17=y \
+            CONFIG_MDC1200=y CONFIG_NET_HTTP=n CONFIG_SFR=n all stack-check
+      - name: Run board, CPS and protocol tests
+        run: |
+          set -eu
+          python3 -m unittest discover -s tests -p test_build_current.py
+          python3 -m unittest discover -s tests -p test_dm36_codec.py
+          cd build/dm36/tests/host
+          tests="txBandsTest preflashTest receiveControlTest audioRouteTest hrc7000PcmTest fd6818Test cpsFastTest
+            p25Test radioCoreTestP25Nxdn radioCoreTestNxdnScrambler uiFlowTestNxdnScrambler
+            radioCoreTestYsf radioCoreTestM17 radioCoreTestDstar dstarTxEqTest uiSignalToolsTest
+            keyassignTest uiFlowTest uiFlowTestDstar settingsTest gfxTest gfxTestZh dmrCallTest radioCoreTest radioCoreTestMonitor
+            radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest
+            radioFeaturesTest radioFeaturesTestNoDual radioListenBandsTest radioListenBandsTestMonitor
+            t3AccessTest t3MsTest t3PduTest hrc7000DmrTest hrc7000DmrTestSplit
+            atmoduleTest moduleUartTest hostlinkBtTest uiFlowTestBt tftpTest cpsTest pppTest"
+          make -j4 check-run $tests
+          for t in $tests; do
+            ./"$t"
+          done
+          python3 cwRequestTest.py --sanitize
+          make check-classic-ui
+          cd ../..
+          python3 tools/i18n.py --check --allow-pending
+          python3 tools/check_doc_links.py
+      - name: Package bench image
+        working-directory: build/dm36
+        run: |
+          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=n"
+          git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
+          python3 tools/release.py --board dm36 --version "bringup-${GITHUB_SHA:0:8}" --git "$GITHUB_SHA"
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dm36-bringup-no-codec
+          path: |
+            build/dm36/dist/
+            integration/dm36/LICENSE
+            integration/dm36/AUTHORS
+            integration/dm36/CONTRIBUTORS
+            LICENSE
+            LICENSES/
+            docs/dm36.md
+            docs/dm36-bluetooth.md
+            docs/monitor-scan.md
+            docs/monitor-scan-cw.md
+            docs/cw-envelope.md
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dm36-bringup-no-codec
+          path: package
+      - uses: actions/download-artifact@v4
+        with:
+          name: p25-phase2-dm36
+          path: phase2
+      - name: Publish the DM-36 bench image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="dm36-bringup-${GITHUB_SHA:0:8}"
+          dist=package/build/dm36/dist
+          (cd "$dist" && sha256sum --check SHA256SUMS)
+          cp "$dist"/rfoundry-*.bin "$dist"/rfoundry-*.json "$dist"/SHA256SUMS package/
+          python3 tools/package_p25_phase2.py --source phase2 --out package \
+            --board dm36 --git "$GITHUB_SHA"
+          (cd package && sha256sum --check SHA256SUMS)
+          archive="Baofeng-DM36-bringup-${GITHUB_SHA:0:8}.zip"
+          (cd package && python3 -m zipfile -c "../$archive" LICENSE LICENSES integration docs SHA256SUMS rfoundry-*.bin rfoundry-*.json)
+          if gh release view "$tag" >/dev/null; then
+            gh release upload "$tag" --clobber \
+              "$archive" package/SHA256SUMS package/rfoundry-*.bin package/rfoundry-*.json
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
+            --title "Baofeng DM-36 · Experimental" --notes-file - \
+            "$archive" package/SHA256SUMS package/rfoundry-*.bin package/rfoundry-*.json <<'NOTES'
+          Compilación experimental de lyra XE1POC para el Baofeng DM-36 con placa DM36-C7000-V2.0. Basada en el trabajo de Joshua Fuller y RadioFoundry. Incluye la imagen sin AMBE, su manifiesto, licencias y sumas SHA-256.
+
+          Incluye la imagen P25 Phase 2 experimental (-p25p2), seleccionada por defecto en el flasher. Recibe llamadas de grupo sin cifrar en canales P25T. Su TX requiere una compilación con calibración RF medida. Esta imagen omite M17 y la repetición de llamadas DMR para ajustar la RAM; la imagen Full anterior se conserva entre los archivos de la versión. La interoperabilidad RF sigue siendo experimental.
+
+          Admite los códecs de fábrica DM36.NRFB.01.015, .020 y .026 desde el respaldo del propio radio. Cada versión conserva su perfil y sus comprobaciones SHA-256. Las herramientas y el flasher reubican las tablas de la .026 dentro de la memoria reservada. Las pruebas de software cubren los tres perfiles y se validó además el respaldo real .015 proporcionado.
+
+          En recepción digital, el DM36 silencia el amplificador tras 160 ms de audio muy bajo y lo reactiva con la voz o un tono para reducir el siseo entre frases. Puede persistir ruido durante el habla. Falta comprobar la mejora en el radio.
+
+          D-STAR incorpora el audio de Jeff Gustafson (jeffgus, b50da3a8). El tono inicial es Treble (Agudos). Para omitir el filtro, vuelve a seleccionar Normal. Low cut y Bright conservan sus ajustes. La comparación con un receptor físico sigue pendiente. El tema Black/orange sigue disponible.
+
+          Corrige el inicio de transmisión DMR Tier III: usa el slot y el ID asignados al sistema, conserva la sincronización con la estación y evita la activación de repetidor convencional después de una concesión. Incluye pruebas de regresión de acceso, asignación de canal y sincronización del módem.
+
+          El escáner VFO recorre las bandas de recepción habilitadas, permite límites entre bandas y salta los huecos. Con RX past bands activo puede barrer de 16 a 1120 MHz como recepción experimental; conserva las rutas AM y FM de radiodifusión al cruzarlas. La transmisión mantiene sus bandas anteriores.
+
+          Frequency Scan (Escaneo cercano) y Morse se incluyen en los perfiles estándar. Frequency Scan busca señales por pasos de frecuencia y RSSI, prueba los decodificadores disponibles, permite escuchar y guardar referencias RX Only. No es un contador instantáneo de frecuencia. Morse usa Audio FM por defecto para decodificar tonos recibidos sobre una portadora FM continua; Entrada RX permite seleccionar Envolvente RF para portadoras pulsadas. Conserva la práctica local y el envío de tonos sobre FM en canales TX permitidos. Las rutas de recepción y envío necesitan comprobación en un DM36 físico.
+
+          Añade transporte Bluetooth para datos y CPS: Settings → Connections → Host port → Bluetooth. El arranque conserva Cable como opción de recuperación; el menú muestra el estado real del módulo. Usa el servicio BLE FFE1, notificaciones FFE2 y escritura FFE3. La instalación de firmware sigue usando cable. El audio de auriculares y el PTT Bluetooth aún requieren completar y comprobar la ruta de hardware; esta versión no los anuncia como funcionales.
+
+          Pendientes las pruebas de encendido, audio y RF en un radio físico. Conserva respaldos de las memorias de programa y datos. [Flasher web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/) · [Notas de la placa](https://github.com/donttellmeimcute/DM36-firmware/blob/main/docs/dm36.md).
+          NOTES

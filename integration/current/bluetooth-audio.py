@@ -425,37 +425,118 @@ edit('core/ui/ui_menus.c', [
 	 '\t    (s->type == ST_NUMBER && s->id == UI_SET_BT_VOLUME) ||'),
 ])
 
-# ---- mic volume buttons and a shorter receive tail ----
+# ---- mic volume frames and a shorter receive tail ----
 # With a call audio link up the mic turns B1 and B2 into its own volume keys: B1 sends C:FN3=P, C:FN3=R, C:VP*, B2 sends
-# C:FN2=P, C:FN2=R, C:VM* (no =SHORT), seen on hardware. The two frames step the mic volume, whatever B1 and B2 are assigned to.
+# C:FN2=P, C:FN2=R, C:VM* (no =SHORT), seen on hardware. The two frames count as a short press of B1 and B2, so what they are
+# assigned to runs in that mode too.
 edit('drivers/bt/atmodule/atmodule.c', [
 	('\t} else if (strcmp(t, "C:SOS*") == 0) {\n\t\tkey_push(s, 8);\n\t}\n',
-	 '\t} else if (strcmp(t, "C:SOS*") == 0) {\n\t\tkey_push(s, 8);\n\t} else if (strcmp(t, "C:VP*") == 0) {\n\t\tkey_push(s, 9);\n'
-	 '\t} else if (strcmp(t, "C:VM*") == 0) {\n\t\tkey_push(s, 10);\n\t}\n'),
-])
-edit('core/ui/ui_svc_storage.c', [
-	('\tif (code == 0 || code > 8) {\n\t\treturn ACT_NONE;\n\t}\n',
-	 '\tif (code == 9 || code == 10) {\t// the mic\'s own volume keys\n\t\tbt_volume_step(code == 9 ? 2 : -2);\n\t\treturn ACT_NONE;\n\t}\n'
-	 '\tif (code == 0 || code > 8) {\n\t\treturn ACT_NONE;\n\t}\n'),
+	 '\t} else if (strcmp(t, "C:SOS*") == 0) {\n\t\tkey_push(s, 8);\n\t} else if (strcmp(t, "C:VP*") == 0) {\n\t\tkey_push(s, 1);\n'
+	 '\t} else if (strcmp(t, "C:VM*") == 0) {\n\t\tkey_push(s, 3);\n\t}\n'),
 ])
 edit('drivers/bt/atmodule/atmodule_stream.c', [
 	('#define POL_TAIL_MS 1500u', '#define POL_TAIL_MS 1u\t// the audio link closes as soon as the radio stops receiving'),
 ])
 
 
-# ---- two more probe rows: speaker gain above 31, to find whether the module takes a larger value than the menu offers ----
+# ---- two more probe rows: read back the speaker and mic gain the module holds (the module refuses a speaker gain above 31) ----
 edit('drivers/bt/atmodule/atmodule.h', [
 	('#define ATMODULE_AUDIO_SEQS 16', '#define ATMODULE_AUDIO_SEQS 18'),
 ])
 edit('drivers/bt/atmodule/atmodule.c', [
-	('"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31",\n', '"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31", "AT+SPKGAIN=47", "AT+SPKGAIN=63",\n'),
+	('"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31",\n', '"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31", "AT+SPKGAIN?", "AT+MICGAIN?",\n'),
 	('{ 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n',
-	 '{ 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n\t{ 15, 0xff }, { 16, 0xff },\t// speaker gain 47, 63\n'),
+	 '{ 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n\t{ 15, 0xff }, { 16, 0xff },\t// ask speaker gain, ask mic gain\n'),
 ])
 edit('core/ui/ui_menus.c', [
 	('{ TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n};',
 	 '{ TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n'
-	 '\t{ TRN(BT_AUDIO_SPKG_47, "Speaker gain 47"), "SPKGAIN=47" }, { TRN(BT_AUDIO_SPKG_63, "Speaker gain 63"), "SPKGAIN=63" },\n};'),
+	 '\t{ TRN(BT_AUDIO_SPK_ASK, "Ask speaker gain"), "SPKGAIN?" }, { TRN(BT_AUDIO_MIC_ASK, "Ask mic gain"), "MICGAIN?" },\n};'),
+])
+
+
+# ---- a longer raw log: the module's last 8 lines (was 3) on the Devices and Audio test screens ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('\tchar raw[3][33];\t// the last lines the module sent (not DATA, not accessory events), shown on screen',
+	 '\tchar raw[8][33];\t// the last lines the module sent (not DATA, not accessory events), shown on screen'),
+	('void atmodule_stream_peer(char *out, size_t len);',
+	 'void atmodule_stream_peer(char *out, size_t len);\nbool atmodule_stream_peer_present(void);\t// a device is connected (the module reported +CONN and no +DISC since)'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('\ts->raw_at = (uint8_t)((s->raw_at + 1u) % 3u);\n\tif (s->raw_count < 3) {',
+	 '\ts->raw_at = (uint8_t)((s->raw_at + 1u) % 8u);\n\tif (s->raw_count < 8) {'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('state.raw[(state.raw_at + 3u - 1u - newest_first) % 3u]', 'state.raw[(state.raw_at + 8u - 1u - newest_first) % 8u]'),
+	('void atmodule_stream_log(uint8_t newest_first, char *out, size_t len)',
+	 'bool atmodule_stream_peer_present(void)\n{\n\treturn bound && state.peer[0] != 0;\n}\n\nvoid atmodule_stream_log(uint8_t newest_first, char *out, size_t len)'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tchar log[3][33];\t// newest first, "" = none', '\tchar log[UI_BT_LOG][33];\t// newest first, "" = none'),
+	('#define UI_BT_DEVICES 6\n', '#define UI_BT_DEVICES 6\n#define UI_BT_LOG 8\t// the module lines kept for the screens\n'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tfor (uint8_t i = 0; i < 3; i++) {\n\t\tatmodule_stream_log(i, d->log[i], sizeof d->log[i]);',
+	 '\tfor (uint8_t i = 0; i < UI_BT_LOG; i++) {\n\t\tatmodule_stream_log(i, d->log[i], sizeof d->log[i]);'),
+])
+edit('core/ui/ui_menus.c', [
+	('\twhile (n < 3 && btd.log[n][0] != 0)', '\twhile (n < UI_BT_LOG && btd.log[n][0] != 0)'),
+])
+
+# ---- Radio speaker: the radio's own speaker amplifier off while a mic is connected and its audio is on ----
+# The flag lives in a free bit of w2_extras (bit 2), so the settings record keeps its size
+edit('core/settings/settings.h', [
+	('void settings_set_bt_audio(uint8_t v, uint32_t now_ms);',
+	 'void settings_set_bt_audio(uint8_t v, uint32_t now_ms);\nbool settings_bt_spk_off(void);\t// Bluetooth: the radio\'s speaker off while a mic is connected with its audio on\nvoid settings_set_bt_spk_off(bool off, uint32_t now_ms);'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'bool settings_bt_spk_off(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tbool off = (live.w2_extras & 4u) != 0;\n\tstorage_quick_unlock();\n\treturn off;\n}\n\n'
+	 'void settings_set_bt_spk_off(bool off, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
+	 '\tst->w2_extras = (uint8_t)(off ? (st->w2_extras | 4u) : (st->w2_extras & ~4u));\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_VOLUME,\t// mic speaker volume 0..31 (the module\'s SPKGAIN)\n',
+	 '\tUI_SET_BT_VOLUME,\t// mic speaker volume 0..31 (the module\'s SPKGAIN)\n\tUI_SET_BT_SPK,\t// the radio\'s speaker: 0 Normal, 1 off while a mic is connected with its audio on\n'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\treturn (v & 128u) ? (v >> 2) & 31u : 25;\n\t}\n',
+	 '\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\treturn (v & 128u) ? (v >> 2) & 31u : 25;\n\t}\n'
+	 '\tcase UI_SET_BT_SPK:\n\t\treturn settings_bt_spk_off() ? 1 : 0;\n'),
+	('\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\tunsigned vol =',
+	 '\tcase UI_SET_BT_SPK:\n\t\tsettings_set_bt_spk_off(value == 1, hal_millis());\n\t\treturn true;\n'
+	 '\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\tunsigned vol ='),
+	# the poll: work out the speaker mute at the same 250 ms step as the settings
+	('\tstatic uint32_t next;\n\tstatic uint8_t cfg;\n\tuint32_t now = hal_millis();\n\tif ((int32_t)(now - next) >= 0) {\n\t\tnext = now + 250u;\n\t\tcfg = settings_bt_audio();\n\t}\n',
+	 '\tstatic uint32_t next;\n\tstatic uint8_t cfg;\n\tstatic bool muted;\n\tuint32_t now = hal_millis();\n\tif ((int32_t)(now - next) >= 0) {\n\t\tnext = now + 250u;\n\t\tcfg = settings_bt_audio();\n'
+	 '\t\tbool mute = (cfg & 3u) != 0 && atmodule_stream_peer_present() && settings_bt_spk_off();\n'
+	 '\t\tif (mute != muted) {\n\t\t\tmuted = mute;\n\t\t\tradio_speaker_mute(mute);\n\t\t}\n\t}\n'),
+])
+edit('core/ui/ui_svc.h', [
+	('void ui_svc_bluetooth_audio_poll(bool receiving);',
+	 'void ui_svc_bluetooth_audio_poll(bool receiving);\nvoid radio_speaker_mute(bool on);\t// the radio\'s speaker amplifier off (a mic plays the audio instead); the board\'s'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void ui_svc_bluetooth_audio_poll(bool receiving) { (void)receiving; }',
+	 'WEAK void ui_svc_bluetooth_audio_poll(bool receiving) { (void)receiving; }\nWEAK void radio_speaker_mute(bool on) { (void)on; }'),
+])
+edit('boards/dm32/radio_dm32.c', [
+	('static void amp_pin(void)\n{\n\tbool gate = BOARD_DMR_AMP_GATE && amp_gate_quiet == AMP_GATE_HOLD && amp_users == AMP_PCM;\n',
+	 'static volatile bool bt_spk_mute;\t// a Bluetooth mic plays the audio: the speaker amplifier stays off\n\n'
+	 'static void amp_pin(void)\n{\n\tbool gate = BOARD_DMR_AMP_GATE && amp_gate_quiet == AMP_GATE_HOLD && amp_users == AMP_PCM;\n\tgate = gate || bt_spk_mute;\n'),
+	('static void amp(uint8_t who, bool on)\n{',
+	 'void radio_speaker_mute(bool on)\n{\n\tuint32_t s = hrc_irq_save();\n\tbt_spk_mute = on;\n\tamp_pin();\n\thrc_irq_restore(s);\n}\n\nstatic void amp(uint8_t who, bool on)\n{'),
+])
+edit('core/ui/ui_menus.c', [
+	('static const int16_t v_btaudio[] = { 0, 1, 2 };',
+	 'static const int16_t v_btspk[] = { 0, 1 };\n'
+	 'static const tr_id_t n_btspk[] = { TRN(BT_SPK_NORMAL, "Normal"), TRN(BT_SPK_OFF_WITH_MIC, "Off with mic") };\n'
+	 'static const int16_t v_btaudio[] = { 0, 1, 2 };'),
+	('\tNUMBER(TRN(SET_ROW_BT_MIC_VOLUME, "Mic volume"), "speaker mic headset loudness gain", UI_SET_BT_VOLUME, 0, 31, 1, NULL),\n};',
+	 '\tNUMBER(TRN(SET_ROW_BT_MIC_VOLUME, "Mic volume"), "speaker mic headset loudness gain", UI_SET_BT_VOLUME, 0, 31, 1, NULL),\n'
+	 '\tLIST(TRN(SET_ROW_BT_RADIO_SPEAKER, "Radio speaker"), "speaker mute radio amplifier mic headset", UI_SET_BT_SPK, v_btspk, n_btspk),\n};'),
+	('s->id == UI_SET_BT_AUDIO || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_AUDIO || s->id == UI_SET_BT_SPK || (s->id >= UI_SET_BT_KEY_FIRST'),
 ])
 
 print('bluetooth audio test applied')

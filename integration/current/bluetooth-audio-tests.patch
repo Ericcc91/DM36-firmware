@@ -1,7 +1,55 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..581b666 100644
+index f5a187a..cb10a15 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
+@@ -132,14 +132,14 @@ static void devices(void)
+ 	// a line that is no address is no device, but it is on the log, and the session goes on
+ 	feed("+SCAN:hello world\r\n+SCAN:\r\n+LESCAN:010203040506,Led\r\n");
+ 	assert(s.device_count == 4 && strcmp(s.devices[3].name, "Led") == 0 && s.state == ATMODULE_IDLE); cases++;
+-	assert(s.raw_count == 3 && strcmp(s.raw[(s.raw_at + 2) % 3], "+LESCAN:010203040506,Led") == 0); cases++;
++	assert(s.raw_count == 8 && strcmp(s.raw[(s.raw_at + 7) % 8], "+LESCAN:010203040506,Led") == 0); cases++;
+ 	// a long name is cut, a name with a control byte is made printable, and the list stops at ATMODULE_DEVICES
+ 	feed("+SCAN:0A0B0C0D0E0F,ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
+ 	assert(strlen(s.devices[4].name) == 15); cases++;
+ 	feed("+SCAN:0A0B0C0D0E10,x\x01y\r\n+SCAN:0A0B0C0D0E11\r\n");
+ 	assert(s.device_count == ATMODULE_DEVICES && strcmp(s.devices[5].name, "x?y") == 0); cases++;
+ 	// accessory events are not on the log
+-	feed("+PTTKEY:3\r\n"); assert(s.raw_count == 3); cases++;
++	feed("+PTTKEY:3\r\n"); assert(s.raw_count == 8); cases++;
+ 	// +CONN names the peer, +DISC clears it, and the list stays through a disconnect
+ 	feed("+CONN:AABBCCDDEEFF,AGHF\r\n"); assert(strcmp(s.peer, "AABBCCDDEEFF,AGHF") == 0 && s.state == ATMODULE_IDLE); cases++;
+ 	feed("+DISC\r\n"); assert(s.peer[0] == 0 && s.device_count == ATMODULE_DEVICES); cases++;
+@@ -182,7 +182,7 @@ static void buttons(void)
+ 	tick(0); feed("OK\r\n+VER:test\r\n");
+ 	// a programmable button: +ADATA:00,7 and then exactly seven bytes
+ 	feed("+ADATA:00,7\r\nC:FN3=P\r\n"); assert(strcmp(s.acc, "FN3 down") == 0 && s.counts.ptt == 3 && s.state == ATMODULE_IDLE); cases++;
+-	assert(strcmp(s.raw[(s.raw_at + 2) % 3], "C:FN3=P") == 0); cases++;	// the frame text is on the log, the header is not
++	assert(strcmp(s.raw[(s.raw_at + 7) % 8], "C:FN3=P") == 0); cases++;	// the frame text is on the log, the header is not
+ 	feed("+ADATA:00,7\r\nC:FN3=R\r\n"); assert(strcmp(s.acc, "FN3 up") == 0 && s.counts.ptt == 3); cases++;
+ 	// the same, one byte at a time, and with no line ending after the frame
+ 	for (const char *p = "+ADATA:00,7\r\nC:FN1=P"; *p; p++) feed((char[]){*p, 0});
+@@ -190,10 +190,10 @@ static void buttons(void)
+ 	feed("+HFREQ:1\r\n"); assert(strcmp(s.acc, "PTT down") == 0 && s.state == ATMODULE_IDLE); cases++;
+ 	// bytes that look like line endings, a zero, and high bytes inside a frame are only frame bytes, shown as hex
+ 	atmodule_feed(&s, (const uint8_t *)"+ADATA:00,6\r\n\r\n\x00\xff\n\r+HFREQ:0\r\n", 29, now);
+-	assert(s.state == ATMODULE_IDLE && strcmp(s.raw[(s.raw_at + 2) % 3], "x0D0A00FF0A0D") == 0); cases++;
++	assert(s.state == ATMODULE_IDLE && strcmp(s.raw[(s.raw_at + 7) % 8], "x0D0A00FF0A0D") == 0); cases++;
+ 	assert(strcmp(s.acc, "PTT up") == 0 && s.counts.malformed == 0); cases++;
+ 	// a frame text that is not a function key is logged and changes nothing
+-	feed("+ADATA:00,6\r\nhello!\r\n"); assert(strcmp(s.raw[(s.raw_at + 2) % 3], "hello!") == 0 && strcmp(s.acc, "PTT up") == 0); cases++;
++	feed("+ADATA:00,6\r\nhello!\r\n"); assert(strcmp(s.raw[(s.raw_at + 7) % 8], "hello!") == 0 && strcmp(s.acc, "PTT up") == 0); cases++;
+ 	// headers that are not frames are ignored: no fault, and the next line reads normally
+ 	feed("+ADATA:00,0\r\n+ADATA:00,17\r\n+ADATA:x,7\r\n+ADATA:00,\r\n+ADATA\r\n+HFREQ:1\r\n");
+ 	assert(s.state == ATMODULE_IDLE && s.payload_len == 0 && strcmp(s.acc, "PTT down") == 0); cases++;
+@@ -211,7 +211,7 @@ static void buttons(void)
+ 	frame("C:FN3=R", 7); assert(strcmp(s.acc, "FN3 up") == 0); cases++;
+ 	frame("C:FN1=SHORT", 11); assert(strcmp(s.acc, "FN1 short") == 0 && s.counts.ptt == base + 2); cases++;
+ 	frame("C:FN2=LONG\0", 11); assert(strcmp(s.acc, "FN2 long") == 0 && s.state == ATMODULE_IDLE); cases++;	// a zero byte ends the frame
+-	assert(strcmp(s.raw[(s.raw_at + 2) % 3], "C:FN2=LONG") == 0); cases++;
++	assert(strcmp(s.raw[(s.raw_at + 7) % 8], "C:FN2=LONG") == 0); cases++;
+ 	frame("C:FN1=LONG", 10); assert(strcmp(s.acc, "FN1 long") == 0); cases++;
+ 	frame("C:VP*\0", 6); assert(strcmp(s.acc, "Volume up") == 0 && s.counts.ptt == base + 3); cases++;
+ 	frame("C:VM*\0", 6); assert(strcmp(s.acc, "Volume down") == 0 && s.counts.ptt == base + 4); cases++;
 @@ -221,10 +221,29 @@ static void buttons(void)
  	frame("C:SOS*", 6); assert(strcmp(s.acc, "SOS long") == 0 && s.state == ATMODULE_IDLE && s.counts.malformed == 0); cases++;
  	frame("C:FN9=X", 7); assert(strcmp(s.acc, "SOS long") == 0); cases++;	// an unknown state is logged and changes nothing
@@ -20,7 +68,7 @@ index f5a187a..581b666 100644
 +	assert(strcmp(atmodule_audio_cmd(9, 0), "AT+CONN=") == 0 && atmodule_audio_cmd(9, 1) == NULL); cases++;
 +	assert(strcmp(atmodule_audio_cmd(10, 0), "AT+MICEN=0") == 0 && strcmp(atmodule_audio_cmd(11, 0), "AT+SPKEN=0") == 0 && strcmp(atmodule_audio_cmd(12, 0), "AT+AUDIO=0") == 0); cases++;
 +	assert(strcmp(atmodule_audio_cmd(13, 0), "AT+SPKGAIN=5") == 0 && strcmp(atmodule_audio_cmd(14, 0), "AT+SPKGAIN=15") == 0 && strcmp(atmodule_audio_cmd(15, 0), "AT+SPKGAIN=31") == 0 && atmodule_audio_cmd(15, 1) == NULL); cases++;
-+	assert(strcmp(atmodule_audio_cmd(16, 0), "AT+SPKGAIN=47") == 0 && strcmp(atmodule_audio_cmd(17, 0), "AT+SPKGAIN=63") == 0 && atmodule_audio_cmd(17, 1) == NULL && atmodule_audio_cmd(18, 0) == NULL); cases++;
++	assert(strcmp(atmodule_audio_cmd(16, 0), "AT+SPKGAIN?") == 0 && strcmp(atmodule_audio_cmd(17, 0), "AT+MICGAIN?") == 0 && atmodule_audio_cmd(17, 1) == NULL && atmodule_audio_cmd(18, 0) == NULL); cases++;
 +	assert(atmodule_audio_cmd(ATMODULE_AUDIO_SEQS, 0) == NULL && atmodule_audio_cmd(255, 0) == NULL && atmodule_audio_cmd(0, 255) == NULL); cases++;
 +	// every command fits the control buffer and goes out
 +	for (uint8_t q = 0; q < ATMODULE_AUDIO_SEQS; q++)
@@ -38,8 +86,8 @@ index f5a187a..581b666 100644
  	frame("C:FN1=LONG", 10); assert(atmodule_key_pop(&s) == 6); cases++;
  	frame("C:SOS=SHORT", 11); assert(atmodule_key_pop(&s) == 7); cases++;
  	frame("C:SOS*", 6); assert(atmodule_key_pop(&s) == 8 && atmodule_key_pop(&s) == 0); cases++;
-+	frame("C:VP*\0", 6); assert(atmodule_key_pop(&s) == 9 && atmodule_key_pop(&s) == 0); cases++;	// the mic's own volume keys
-+	frame("C:VM*\0", 6); assert(atmodule_key_pop(&s) == 10 && atmodule_key_pop(&s) == 0); cases++;
++	frame("C:VP*\0", 6); assert(atmodule_key_pop(&s) == 1 && atmodule_key_pop(&s) == 0); cases++;	// the mic's own volume keys count as B1 and B2 short presses
++	frame("C:VM*\0", 6); assert(atmodule_key_pop(&s) == 3 && atmodule_key_pop(&s) == 0); cases++;
  	frame("C:FN4=SHORT", 11); frame("C:FN9=LONG", 10); assert(atmodule_key_pop(&s) == 0); cases++;	// not a button of the mic
  	frame("C:FN3=SHORT", 11); frame("C:FN2=SHORT", 11); frame("C:FN1=SHORT", 11);
  	assert(atmodule_key_pop(&s) == 1 && atmodule_key_pop(&s) == 3 && atmodule_key_pop(&s) == 5 && atmodule_key_pop(&s) == 0); cases++;
@@ -50,16 +98,16 @@ index f5a187a..581b666 100644
 +	// a fault leaves its reason and the module's last bytes in the log, as text and as hex
 +	init(); identify(); feed("OK\r\n+AGHF:1\nrest");
 +	assert(s.state == ATMODULE_FAULT && s.counts.malformed != 0); cases++;
-+	assert(s.raw_count == 3 && strncmp(s.raw[(s.raw_at + 2) % 3], "!B ", 3) == 0); cases++;	// the newest line
-+	assert(strstr(s.raw[(s.raw_at + 2) % 3], "+AGHF:1.") != NULL); cases++;	// up to the byte that broke it (the lone \n)
-+	assert(strncmp(s.raw[(s.raw_at + 1) % 3], "x ", 2) == 0 && strstr(s.raw[(s.raw_at + 1) % 3], "2B414748463A310A") != NULL); cases++;
++	assert(s.raw_count >= 3 && strncmp(s.raw[(s.raw_at + 7) % 8], "!B ", 3) == 0); cases++;	// the newest line
++	assert(strstr(s.raw[(s.raw_at + 7) % 8], "+AGHF:1.") != NULL); cases++;	// up to the byte that broke it (the lone \n)
++	assert(strncmp(s.raw[(s.raw_at + 6) % 8], "x ", 2) == 0 && strstr(s.raw[(s.raw_at + 6) % 8], "2B414748463A310A") != NULL); cases++;
 +	init(); identify(); tick(5000); tick(1); assert(s.state == ATMODULE_IDLE); feed("+DAT"); tick(6000);
-+	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!T ", 3) == 0 && strstr(s.raw[(s.raw_at + 2) % 3], "+DAT") != NULL); cases++;
++	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 7) % 8], "!T ", 3) == 0 && strstr(s.raw[(s.raw_at + 7) % 8], "+DAT") != NULL); cases++;
 +	// the module drives zeros before +READY: skipped; a zero later is still a fault
 +	init(); assert(s.state == ATMODULE_STARTING);
 +	{ static const uint8_t z[3] = { 0, 0, 0 }; atmodule_feed(&s, z, 3, now); assert(s.state == ATMODULE_STARTING && s.counts.malformed == 0); cases++;
 +	  identify(); tick(0); assert(s.state == ATMODULE_IDLE); cases++;
-+	  atmodule_feed(&s, z, 1, now); assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!B ", 3) == 0); cases++; }
++	  atmodule_feed(&s, z, 1, now); assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 7) % 8], "!B ", 3) == 0); cases++; }
 +	// what the module sent while starting on the radio: noise, also a partial line that never ends
 +	init(); assert(s.state == ATMODULE_STARTING);
 +	{ static const uint8_t g[] = { 0xff, 0xfe, 0xff, 0xff, 0x80, 0x02, 0x44, 0x80, 0x00, 0x00, 'x', '\r', 0xff, 0xfe };
@@ -73,11 +121,11 @@ index f5a187a..581b666 100644
 +	identify(); tick(0); assert(s.state == ATMODULE_IDLE); cases++;
 +	tick(5000); errors = 2; tick(1); assert(s.state == ATMODULE_FAULT); cases++;	// the window is over: a line error faults again
 +	init(); identify(); errors = 1; tick(1);
-+	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 2) % 3], "!U ", 3) == 0); cases++;
++	assert(s.state == ATMODULE_FAULT && strncmp(s.raw[(s.raw_at + 7) % 8], "!U ", 3) == 0); cases++;
  }
  static void partitions(void)
  {
-@@ -366,6 +414,41 @@ static void adapter(void)
+@@ -366,6 +414,43 @@ static void adapter(void)
  	assert(atmodule_stream.write(&b,1)==1);
  	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
  	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
@@ -87,6 +135,7 @@ index f5a187a..581b666 100644
 +		#define SAW(txt) (out_len && memmem(output, out_len, txt, strlen(txt)) != NULL)
 +		memcpy(input, "+CONN:AABBCCDDEEFF,SPP\r\n", 24); in_len = 24; in_at = 0; atmodule_stream.wait_rx(0);
 +		out_len = 0;
++		assert(atmodule_stream_peer_present()); cases++;	// the speaker mute follows this
 +		POLL(300, 1, 20, false); assert(SAW("AT+MICGAIN=15")); out_len = 0; cases++;
 +		POLL(300, 1, 20, false); assert(SAW("AT+MICEN=1")); out_len = 0; cases++;
 +		POLL(300, 1, 20, false); assert(SAW("AT+SPKEN=1")); out_len = 0; cases++;
@@ -100,6 +149,7 @@ index f5a187a..581b666 100644
 +		POLL(300, 0, 7, false); assert(SAW("AT+AUDIO=0")); out_len = 0; cases++;	// off again
 +		memcpy(input, "+DISC:AABBCCDDEEFF,SPP\r\n", 24); in_len = 24; in_at = 0; atmodule_stream.wait_rx(0);
 +		POLL(300, 1, 7, false); assert(out_len == 0); cases++;	// nothing is sent with no device connected
++		assert(!atmodule_stream_peer_present()); cases++;
 +		#undef POLL
 +		#undef SAW
 +	}
@@ -120,7 +170,7 @@ index f5a187a..581b666 100644
  	assert(atmodule_stream_state() == ATMODULE_DISABLED);
  }
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index e047d00..46ca4ec 100644
+index e047d00..e193381 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -805,6 +805,15 @@ uint8_t ui_svc_bluetooth_key(void)
@@ -139,11 +189,20 @@ index e047d00..46ca4ec 100644
  int ui_svc_bluetooth_action(ui_bt_action_t a, const char *mac)
  {
  	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
+@@ -4358,7 +4367,7 @@ static bool run_token(char *t, char *err, size_t len)
+ 		return true;
+ 	}
+ 	if (strcmp(t, "bt-log") == 0 && arg != NULL) {	// bt-log:text, a line the module sent
+-		memmove(sim_btd.log[1], sim_btd.log[0], 2 * sizeof sim_btd.log[0]);
++		memmove(sim_btd.log[1], sim_btd.log[0], (UI_BT_LOG - 1) * sizeof sim_btd.log[0]);
+ 		snprintf(sim_btd.log[0], sizeof sim_btd.log[0], "%s", arg);
+ 		advance(20);
+ 		return true;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 25246dd..24ceaac 100644
+index 25246dd..0a08a11 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -1127,6 +1127,17 @@ static const flow_t flows[] = {
+@@ -1127,6 +1127,19 @@ static const flow_t flows[] = {
  	{ "S mic button B3 press", "ok 7 up up ok ok down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:5 wait:200", "locked=1", 0, false },
  	{ "S mic button emergency button hold", "ok 7 up up ok ok down down down down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:8 wait:200", "locked=1", 0, false },
  	{ "S mic button an unknown code does nothing", "ok 7 up up ok ok down down down down down down ok ok ok ok ok ok", "bt-btn:9 bt-btn:0 wait:200", "locked=0", 0, false },
@@ -155,8 +214,10 @@ index 25246dd..24ceaac 100644
 +	{ "S Bluetooth audio test connect last", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down", "ok wait:200", "btact=audio:9", 1, false },
 +	{ "S Bluetooth audio test speaker off", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down down down", "ok wait:200", "btact=audio:11", 1, false },
 +	{ "S Bluetooth audio test speaker gain 31", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down down down down down down down", "ok wait:200", "btact=audio:15", 1, false },
++{ "S Bluetooth audio test ask mic gain", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down down down down down down down down down", "ok wait:200", "btact=audio:17", 1, false },
 +	{ "S Bluetooth mic audio row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down", "ok", "focus=Mic_audio", 1, false },
 +	{ "S Bluetooth mic volume row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down", "ok", "focus=Mic_volume", 1, false },
++{ "S Bluetooth radio speaker row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down", "ok", "focus=Radio_speaker", 1, false },
 +	{ "S Bluetooth audio test needs the module ready", "ok 7 up up ok ok bt-state:1 down down down down down down down down down down down down down down ok", "ok wait:200", "toast=Bluetooth_not_ready", 1, false },
  	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
  	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },
