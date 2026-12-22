@@ -753,7 +753,7 @@ edit('core/ui/ui_svc_storage.c', [
 ])
 
 # ---- On receive: open the speaker mic's audio first, then key, so the talk permit tone is heard ----
-# In On receive the audio link is closed until a press. The press now opens it, and the radio keys 500 ms after it is open
+# In On receive the audio link is closed until a press. The press now opens it, and the radio keys 250 ms after it is open
 # (3 s at most), so the tone plays into an open link.
 edit('core/ui/ui_svc_storage.c', [
 	('\tbool want = ptt_en && atmodule_stream_ptt();\n',
@@ -762,9 +762,73 @@ edit('core/ui/ui_svc_storage.c', [
 	 '\tbool open = atmodule_stream_audio_open();\n'
 	 '\topen_at = !open ? 0u : open_at != 0u ? open_at : (now | 1u);\n'
 	 '\tpress_at = !pressed ? 0u : press_at != 0u ? press_at : (now | 1u);\n'
-	 '\t// On receive the link opens at the press: the radio keys once it has been open for 500 ms (3 s at most)\n'
-	 '\tbool want = pressed && ((cfg & 3u) != 1u || (open_at != 0u && (int32_t)(now - open_at) >= 500) || (int32_t)(now - press_at) >= 3000);\n'),
+	 '\t// On receive the link opens at the press: the radio keys once it has been open for 250 ms (3 s at most)\n'
+	 '\tbool want = pressed && ((cfg & 3u) != 1u || (open_at != 0u && (int32_t)(now - open_at) >= 250) || (int32_t)(now - press_at) >= 3000);\n'),
 	('| (quiet ? 128u : 0u)), receiving || keyed);', '| (quiet ? 128u : 0u)), receiving || pressed);'),
+])
+
+# ---- The speaker mic's Emergency button works like a Motorola's ----
+# Hold it 250 ms: the radio's emergency starts (tone, alarm, then the hot mic: the speaker mic's voice is sent for the hot mic
+# time) and the screen says EMERGENCY ACTIVE. A short press while it is active cancels it and clears the screen.
+edit('drivers/bt/atmodule/atmodule.h', [
+	('\tbool ptt_down, adata_frame;', '\tbool ptt_down, sos_down, adata_frame;'),
+	('bool atmodule_stream_ptt(void);', 'bool atmodule_stream_ptt(void);\nbool atmodule_stream_sos(void);\t// the speaker mic\'s Emergency button is held down'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('s->ptt_down = s->adata_frame = false;', 's->ptt_down = s->sos_down = s->adata_frame = false;'),
+	('\tif (strcmp(t, "C:SOS=SHORT") == 0) {\n\t\tkey_push(s, 7);',
+	 '\tif (strcmp(t, "C:SP*") == 0) {\n\t\ts->sos_down = true;\n\t} else if (strcmp(t, "C:SR*") == 0) {\n\t\ts->sos_down = false;\n\t} else if (strcmp(t, "C:SOS=SHORT") == 0) {\n\t\tkey_push(s, 7);'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('bool atmodule_stream_audio_open(void)\n{',
+	 'bool atmodule_stream_sos(void)\n{\n\treturn bound && state.peer[0] != 0 && state.sos_down;\n}\n\nbool atmodule_stream_audio_open(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('void ui_svc_bluetooth_audio_poll(bool receiving);',
+	 'void ui_svc_bluetooth_audio_poll(bool receiving);\nuint8_t ui_svc_bluetooth_sos(void);\t// the speaker mic\'s Emergency button: 1 held 250 ms, 2 a short press, else 0 (once each)\nbool ui_svc_emergency_hot_mic(void);\t// the emergency call is keyed by itself'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK uint8_t ui_svc_bluetooth_key(void) { return 0; }',
+	 'WEAK uint8_t ui_svc_bluetooth_key(void) { return 0; }\nWEAK uint8_t ui_svc_bluetooth_sos(void) { return 0; }\nWEAK bool ui_svc_emergency_hot_mic(void) { return false; }'),
+])
+edit('core/ui/ui_svc_emergency.c', [
+	('void ui_svc_emergency_dismiss(void)',
+	 'bool ui_svc_emergency_hot_mic(void)\n{\n\treturn dmr_emergency_state() == DMR_EMERGENCY_HOT_MIC;\n}\n\nvoid ui_svc_emergency_dismiss(void)'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('void ui_svc_bluetooth_audio_poll(bool receiving)\n{',
+	 'static volatile uint8_t sos_ev;\n\nuint8_t ui_svc_bluetooth_sos(void)\n{\n\tuint8_t e = sos_ev;\n\tsos_ev = 0;\n\treturn e;\n}\n\nvoid ui_svc_bluetooth_audio_poll(bool receiving)\n{'),
+	('\tstatic uint32_t press_at, open_at;\n',
+	 '\tstatic uint32_t press_at, open_at, sos_at;\n\tstatic bool sos_was, sos_fired;\n'
+	 '\tbool sos = atmodule_stream_sos();\n'
+	 '\tif (sos && !sos_was) {\n\t\tsos_at = now;\n\t\tsos_fired = false;\n\t}\n'
+	 '\tif (sos && !sos_fired && (int32_t)(now - sos_at) >= 250) {\t// held: start the emergency\n\t\tsos_fired = true;\n\t\tsos_ev = 1;\n\t}\n'
+	 '\tif (!sos && sos_was && !sos_fired) {\t// a short press\n\t\tsos_ev = 2;\n\t}\n'
+	 '\tsos_was = sos;\n'),
+	('\tint32_t age = keyed ? radio_tx_age_ms() : -1;\n',
+	 '\tbool hot = ui_svc_emergency_hot_mic();\t// the emergency call keys itself: the speaker mic carries its voice\n'
+	 '\tint32_t age = keyed || hot ? radio_tx_age_ms() : -1;\n'),
+	('receiving || pressed);', 'receiving || pressed || sos || ui_svc_emergency_active());'),
+])
+edit('core/ui/ui_app.c', [
+	('bool ui_app_bt_key(input_event_t *ev)\n{\n',
+	 'bool ui_app_bt_key(input_event_t *ev)\n{\n'
+	 '\tstatic bool mic_started, was_active, own_screen;\t// the speaker mic started the emergency: it shows the screen\n'
+	 '\tuint8_t sos = ui_svc_bluetooth_sos();\n'
+	 '\tif (sos == 1 && !ui_svc_emergency_active()) {\t// the Emergency button held: even with the keys locked\n'
+	 '\t\tif (ui_svc_emergency(true)) {\n\t\t\tmic_started = true;\n\t\t} else {\n'
+	 '\t\t\tui_toast(TR(EMERG_WHY_NEEDS_DMR_AND_ID, "Emergency needs a DMR channel and ID"));\n\t\t}\n'
+	 '\t} else if (sos == 2 && ui_svc_emergency_active()) {\t// a short press ends it\n'
+	 '\t\t(void)ui_svc_emergency(false);\n\t\tui_toast(TR(EMERG_TOAST_CANCELED, "Emergency canceled"));\n\t}\n'
+	 '\tbool active = ui_svc_emergency_active();\n'
+	 '\tif (active && !was_active && mic_started && stack[sp].scr != SCR_EMERGENCY) {\t// the screen says so\n'
+	 '\t\temerg_id = 0;\n\t\tstrcpy(emerg_name, TR(EMERG_STATE_ACTIVE, "ACTIVE"));\n\t\tui_push(SCR_EMERGENCY, 0);\n\t\town_screen = true;\n'
+	 '\t} else if (!active && was_active) {\n\t\tif (own_screen && stack[sp].scr == SCR_EMERGENCY) {\n\t\t\tui_pop();\n\t\t}\n\t\town_screen = false;\n\t\tmic_started = false;\n\t}\n'
+	 '\twas_active = active;\n'),
+])
+edit('core/ui/ui_screens.c', [
+	('\tif (name != NULL && name[0] && y + L->small->h <= L->hint_y) {\n\t\tsb_init(&b, buf, sizeof buf);\n\t\tsb_str(&b, "ID ");',
+	 '\tif (name != NULL && name[0] && id != 0 && y + L->small->h <= L->hint_y) {\n\t\tsb_init(&b, buf, sizeof buf);\n\t\tsb_str(&b, "ID ");'),
 ])
 
 print('bluetooth audio test applied')

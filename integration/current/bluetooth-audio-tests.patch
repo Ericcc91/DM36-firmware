@@ -1,5 +1,5 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..9bb879a 100644
+index f5a187a..596ce0d 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
 @@ -132,14 +132,14 @@ static void devices(void)
@@ -50,7 +50,7 @@ index f5a187a..9bb879a 100644
  	frame("C:FN1=LONG", 10); assert(strcmp(s.acc, "FN1 long") == 0); cases++;
  	frame("C:VP*\0", 6); assert(strcmp(s.acc, "Volume up") == 0 && s.counts.ptt == base + 3); cases++;
  	frame("C:VM*\0", 6); assert(strcmp(s.acc, "Volume down") == 0 && s.counts.ptt == base + 4); cases++;
-@@ -221,10 +221,29 @@ static void buttons(void)
+@@ -221,18 +221,42 @@ static void buttons(void)
  	frame("C:SOS*", 6); assert(strcmp(s.acc, "SOS long") == 0 && s.state == ATMODULE_IDLE && s.counts.malformed == 0); cases++;
  	frame("C:FN9=X", 7); assert(strcmp(s.acc, "SOS long") == 0); cases++;	// an unknown state is logged and changes nothing
  	frame("C:ZZ=1", 6); assert(strcmp(s.acc, "SOS long") == 0 && s.state == ATMODULE_IDLE); cases++;
@@ -82,8 +82,12 @@ index f5a187a..9bb879a 100644
  	frame("C:FN3=SHORT", 11); assert(atmodule_key_pop(&s) == 1); cases++;
  	frame("C:FN3=LONG", 10); assert(atmodule_key_pop(&s) == 2); cases++;
  	frame("C:FN2=SHORT", 11); assert(atmodule_key_pop(&s) == 3); cases++;
-@@ -233,6 +252,8 @@ static void buttons(void)
+ 	frame("C:FN2=LONG\0", 11); assert(atmodule_key_pop(&s) == 4); cases++;
+ 	frame("C:FN1=SHORT", 11); assert(atmodule_key_pop(&s) == 5); cases++;
  	frame("C:FN1=LONG", 10); assert(atmodule_key_pop(&s) == 6); cases++;
++	frame("C:SP*", 5); assert(s.sos_down); cases++;
++	frame("C:SR*", 5); assert(!s.sos_down); cases++;
++	frame("C:SP*", 5); assert(s.sos_down); cases++;
  	frame("C:SOS=SHORT", 11); assert(atmodule_key_pop(&s) == 7); cases++;
  	frame("C:SOS*", 6); assert(atmodule_key_pop(&s) == 8 && atmodule_key_pop(&s) == 0); cases++;
 +	frame("C:VP*\0", 6); assert(atmodule_key_pop(&s) == 1 && atmodule_key_pop(&s) == 0); cases++;	// the mic's own volume keys count as B1 and B2 short presses
@@ -91,7 +95,7 @@ index f5a187a..9bb879a 100644
  	frame("C:FN4=SHORT", 11); frame("C:FN9=LONG", 10); assert(atmodule_key_pop(&s) == 0); cases++;	// not a button of the mic
  	frame("C:FN3=SHORT", 11); frame("C:FN2=SHORT", 11); frame("C:FN1=SHORT", 11);
  	assert(atmodule_key_pop(&s) == 1 && atmodule_key_pop(&s) == 3 && atmodule_key_pop(&s) == 5 && atmodule_key_pop(&s) == 0); cases++;
-@@ -243,6 +264,33 @@ static void buttons(void)
+@@ -243,6 +267,33 @@ static void buttons(void)
  	frame("C:FN3=LONG", 10); atmodule_fault(&s, now); assert(atmodule_key_pop(&s) == 0); cases++;	// a lost link forgets them
  	// a new module session starts with no button event
  	atmodule_disable(&s, now); assert(atmodule_enable(&s, now)); assert(s.acc[0] == 0); cases++;
@@ -125,7 +129,7 @@ index f5a187a..9bb879a 100644
  }
  static void partitions(void)
  {
-@@ -366,6 +414,56 @@ static void adapter(void)
+@@ -366,6 +417,56 @@ static void adapter(void)
  	assert(atmodule_stream.write(&b,1)==1);
  	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
  	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
