@@ -1,5 +1,5 @@
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index cf16428..a3e258b 100644
+index cf16428..1e509b1 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -260,6 +260,11 @@ airQueueTest: airQueueTest.c fuzz.h $(CORE)/dmr/dmrAirQueue.c $(CORE)/dmr/dmrAir
@@ -14,6 +14,21 @@ index cf16428..a3e258b 100644
  sigToneTest: sigToneTest.c $(CORE)/radio/sigtone.c $(CORE)/radio/sigtone.h $(CORE)/radio/beep.c $(CORE)/radio/beep.h
  	$(CC) $(CFLAGS) -Wshadow -I$(ROOT)/hal -o $@ sigToneTest.c $(CORE)/radio/sigtone.c $(CORE)/radio/beep.c
  
+@@ -1121,12 +1126,13 @@ paKeyrunTest: paKeyrunTest.c $(CORE)/radio/pa_keyrun.c $(CORE)/radio/pa_keyrun.h
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ paKeyrunTest.c $(CORE)/radio/pa_keyrun.c
+ 
+ run: run-ambe
+-run-ambe: ambeFecTest ambeVoiceTest ambeVoiceCaptureTest ambeVoiceRxTrimTest sigToneTest micGainTest refTrimTest paKeyupTest paSweepTest paKeyrunTest
++run-ambe: ambeFecTest ambeVoiceTest ambeVoiceCaptureTest ambeVoiceRxTrimTest sigToneTest voiceTest micGainTest refTrimTest paKeyupTest paSweepTest paKeyrunTest
+ 	./ambeFecTest
+ 	./ambeVoiceTest
+ 	./ambeVoiceCaptureTest
+ 	./ambeVoiceRxTrimTest
+ 	./sigToneTest
++	./voiceTest
+ 	./micGainTest
+ 	./refTrimTest
+ 	./paKeyupTest
 diff --git a/tests/host/voiceTest.c b/tests/host/voiceTest.c
 new file mode 100644
 index 0000000..fa31100
