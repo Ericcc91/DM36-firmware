@@ -1,5 +1,5 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..aae5fe4 100644
+index f5a187a..1442966 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
 @@ -132,14 +132,14 @@ static void devices(void)
@@ -125,7 +125,7 @@ index f5a187a..aae5fe4 100644
  }
  static void partitions(void)
  {
-@@ -366,6 +414,56 @@ static void adapter(void)
+@@ -366,6 +414,53 @@ static void adapter(void)
  	assert(atmodule_stream.write(&b,1)==1);
  	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
  	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
@@ -145,9 +145,6 @@ index f5a187a..aae5fe4 100644
 +		POLL(300, 1, 20, true); assert(out_len == 0); cases++;
 +		POLL(300, 1, 20, false); assert(SAW("AT+AUDIO=0")); out_len = 0; cases++;	// closed as soon as the radio stops receiving
 +		POLL(300, 1, 7, false); assert(SAW("AT+SPKGAIN=7")); out_len = 0; cases++;	// a volume change
-+		atmodule_stream_mic_gain(22); POLL(300, 1, 7, false); assert(SAW("AT+MICGAIN=22")); out_len = 0; cases++;	// a mic gain change
-+		POLL(300, 1, 7, false); assert(out_len == 0); cases++;
-+		atmodule_stream_mic_gain(99); POLL(300, 1, 7, false); assert(SAW("AT+MICGAIN=31")); out_len = 0; cases++;	// capped at 31
 +		POLL(300, 2, 7, false); assert(SAW("AT+AUDIO=1")); out_len = 0; cases++;	// always on
 +		assert(atmodule_stream_audio_open()); cases++;
 +		POLL(300, 0, 7, false); assert(SAW("AT+AUDIO=0")); out_len = 0; cases++;	// off again
@@ -212,10 +209,10 @@ index e047d00..e193381 100644
  		advance(20);
  		return true;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 25246dd..5c447a0 100644
+index 25246dd..0ab18bb 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -1127,6 +1127,21 @@ static const flow_t flows[] = {
+@@ -1127,6 +1127,20 @@ static const flow_t flows[] = {
  	{ "S mic button B3 press", "ok 7 up up ok ok down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:5 wait:200", "locked=1", 0, false },
  	{ "S mic button emergency button hold", "ok 7 up up ok ok down down down down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:8 wait:200", "locked=1", 0, false },
  	{ "S mic button an unknown code does nothing", "ok 7 up up ok ok down down down down down down ok ok ok ok ok ok", "bt-btn:9 bt-btn:0 wait:200", "locked=0", 0, false },
@@ -232,7 +229,6 @@ index 25246dd..5c447a0 100644
 +	{ "S Bluetooth mic volume row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down", "ok", "focus=Mic_volume", 1, false },
 +{ "S Bluetooth radio speaker row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down", "ok", "focus=Radio_speaker", 1, false },
 +{ "S Bluetooth mic ptt row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down down", "ok", "focus=Mic_PTT", 1, false },
-+{ "S Bluetooth bt mic gain row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down down down", "ok", "focus=BT_mic_gain", 1, false },
 +	{ "S Bluetooth audio test needs the module ready", "ok 7 up up ok ok bt-state:1 down down down down down down down down down down down down down down ok", "ok wait:200", "toast=Bluetooth_not_ready", 1, false },
  	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
  	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },
