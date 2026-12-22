@@ -598,4 +598,81 @@ edit('core/ui/ui_menus.c', [
 	('s->id == UI_SET_BT_SPK || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_SPK || s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST'),
 ])
 
+# ---- Mic PTT hold limit 60 s (the mic lets go by itself; every other injected hold stays at 10 s) ----
+edit('core/input/input.h', [
+	('#define INPUT_INJECT_GAP_MS	40u',
+	 '#define INPUT_PTT_ACCESSORY_MS	60000u	// longest hold input_inject_ptt accepts (a Bluetooth mic\'s PTT); the other callers stay at INPUT_INJECT_MAX_MS\n#define INPUT_INJECT_GAP_MS	40u'),
+])
+edit('core/input/input_task.c', [
+	('\tif (action == ACT_PTT) {\n\t\treturn input_inject_ptt(true, hold_ms);\n\t}',
+	 '\tif (action == ACT_PTT) {\n\t\treturn input_inject_ptt(true, hold_ms > INPUT_INJECT_MAX_MS ? INPUT_INJECT_MAX_MS : hold_ms);\n\t}'),
+	('\tif (max_ms == 0 || max_ms > INPUT_INJECT_MAX_MS) {\n\t\tmax_ms = INPUT_INJECT_MAX_MS;\n\t}\n\ttaskENTER_CRITICAL();\n\tif (down) {',
+	 '\tif (max_ms == 0) {\n\t\tmax_ms = INPUT_INJECT_MAX_MS;\n\t} else if (max_ms > INPUT_PTT_ACCESSORY_MS) {\n\t\tmax_ms = INPUT_PTT_ACCESSORY_MS;\n\t}\n\ttaskENTER_CRITICAL();\n\tif (down) {'),
+])
+edit('core/ui/ui_svc_radio.c', [
+	('\t(void)input_inject_ptt(down, 0);', '\t(void)input_inject_ptt(down, INPUT_PTT_ACCESSORY_MS);'),
+])
+
+# ---- Mic source test: while the mic's PTT is held, try the audio chip's other mic inputs (a probe; reverts on release) ----
+# Flag: w2_extras bits 4-5 (0 radio mic, 1 try MIC2, 2 try line in)
+edit('core/settings/settings.h', [
+	('void settings_set_bt_ptt(bool on, uint32_t now_ms);',
+	 'void settings_set_bt_ptt(bool on, uint32_t now_ms);\nuint8_t settings_bt_micsrc(void);\t// Bluetooth: mic input trial while the mic keys the radio, 0 = none\nvoid settings_set_bt_micsrc(uint8_t v, uint32_t now_ms);'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'uint8_t settings_bt_micsrc(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tuint8_t v = (uint8_t)((live.w2_extras >> 4) & 3u);\n\tstorage_quick_unlock();\n\treturn v > 2 ? 0 : v;\n}\n\n'
+	 'void settings_set_bt_micsrc(uint8_t v, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
+	 '\tst->w2_extras = (uint8_t)((st->w2_extras & ~0x30u) | ((unsigned)(v > 2 ? 0 : v) << 4));\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n',
+	 '\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n\tUI_SET_BT_MICSRC,\t// mic input trial while the mic keys the radio: 0 none, 1 MIC2, 2 line in\n'),
+	('void radio_accessory_ptt(bool down);',
+	 'void radio_bt_mic_source(uint8_t trial);\t// the audio chip\'s mic input trial (0 = the radio\'s own mic); the board\'s\nvoid radio_accessory_ptt(bool down);'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void radio_accessory_ptt(bool down) { (void)down; }',
+	 'WEAK void radio_accessory_ptt(bool down) { (void)down; }\nWEAK void radio_bt_mic_source(uint8_t trial) { (void)trial; }'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n\tcase UI_SET_BT_MICSRC:\n\t\treturn settings_bt_micsrc();\n'),
+	('\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n\tcase UI_SET_BT_MICSRC:\n\t\tsettings_set_bt_micsrc((uint8_t)value, hal_millis());\n\t\treturn true;\n'),
+	('\tstatic bool muted, ptt_en, keyed;\n',
+	 '\tstatic bool muted, ptt_en, keyed;\n\tstatic uint8_t trial, applied;\n'),
+	('\t\tptt_en = settings_bt_ptt();\n',
+	 '\t\tptt_en = settings_bt_ptt();\n\t\ttrial = settings_bt_micsrc();\n'),
+	('\t\tradio_accessory_ptt(want);\n\t}\n',
+	 '\t\tradio_accessory_ptt(want);\n\t}\n'
+	 '\t{\t// the mic input trial holds only while the mic keys the radio; the transmit set-up may rewrite the chip, so it is repeated\n'
+	 '\t\tuint8_t t = keyed ? trial : 0;\n'
+	 '\t\tif (t != 0 || applied != 0) {\n\t\t\tradio_bt_mic_source(t);\n\t\t\tapplied = t;\n\t\t}\n\t}\n'),
+])
+edit('boards/dm32/radio_dm32.c', [
+	('void radio_speaker_mute(bool on)\n{',
+	 '// A probe: which of the audio chip\'s inputs carries a Bluetooth mic is not known. trial 1 powers MIC2 and selects it, 2\n'
+	 '// selects the line input; 0 puts the saved start-up values back. Only the analog input changes\n'
+	 'void radio_bt_mic_source(uint8_t trial)\n{\n\tstatic bool saved;\n\tstatic uint8_t mic2, adc;\n\tuint32_t s = hrc_irq_save();\n'
+	 '\tif (trial == 0) {\n\t\tif (saved) {\n\t\t\tuint8_t cur = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n'
+	 '\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_MIC2, mic2);\n'
+	 '\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_ADC, (uint8_t)((cur & 0x80u) | (adc & 0x7Fu)));\n\t\t\tsaved = false;\n\t\t}\n'
+	 '\t} else {\n\t\tif (!saved) {\n\t\t\tmic2 = hrc7000_codec_rd(&modem, C7_CODEC_CR_MIC2);\n\t\t\tadc = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n\t\t\tsaved = true;\n\t\t}\n'
+	 '\t\tuint8_t cur = hrc7000_codec_rd(&modem, C7_CODEC_CR_ADC);\n'
+	 '\t\tif (trial == 1) {\n\t\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_MIC2, 0x00);\n\t\t}\n'
+	 '\t\thrc7000_codec_wr(&modem, C7_CODEC_CR_ADC, (uint8_t)((cur & ~3u) | (trial == 1 ? 1u : 2u)));\n\t}\n'
+	 '\thrc_irq_restore(s);\n}\n\nvoid radio_speaker_mute(bool on)\n{'),
+])
+edit('core/ui/ui_menus.c', [
+	('static const int16_t v_btaudio[] = { 0, 1, 2 };',
+	 'static const int16_t v_btmicsrc[] = { 0, 1, 2 };\n'
+	 'static const tr_id_t n_btmicsrc[] = { TRN(BT_MICSRC_RADIO, "Radio mic"), TRN(BT_MICSRC_MIC2, "Try MIC2"), TRN(BT_MICSRC_LINE, "Try line in") };\n'
+	 'static const int16_t v_btaudio[] = { 0, 1, 2 };'),
+	('UI_SET_BT_PTT, v_btptt, n_btptt),\n};',
+	 'UI_SET_BT_PTT, v_btptt, n_btptt),\n\tLIST(TRN(SET_ROW_BT_MIC_SOURCE, "Mic source test"), "mic input source test codec bluetooth", UI_SET_BT_MICSRC, v_btmicsrc, n_btmicsrc),\n};'),
+	('s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_PTT || s->id == UI_SET_BT_MICSRC || (s->id >= UI_SET_BT_KEY_FIRST'),
+])
+
 print('bluetooth audio test applied')

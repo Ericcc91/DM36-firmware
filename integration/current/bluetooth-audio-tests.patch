@@ -207,10 +207,10 @@ index e047d00..e193381 100644
  		advance(20);
  		return true;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 25246dd..0ab18bb 100644
+index 25246dd..7c4ff75 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -1127,6 +1127,20 @@ static const flow_t flows[] = {
+@@ -1127,6 +1127,21 @@ static const flow_t flows[] = {
  	{ "S mic button B3 press", "ok 7 up up ok ok down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:5 wait:200", "locked=1", 0, false },
  	{ "S mic button emergency button hold", "ok 7 up up ok ok down down down down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:8 wait:200", "locked=1", 0, false },
  	{ "S mic button an unknown code does nothing", "ok 7 up up ok ok down down down down down down ok ok ok ok ok ok", "bt-btn:9 bt-btn:0 wait:200", "locked=0", 0, false },
@@ -227,6 +227,7 @@ index 25246dd..0ab18bb 100644
 +	{ "S Bluetooth mic volume row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down", "ok", "focus=Mic_volume", 1, false },
 +{ "S Bluetooth radio speaker row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down", "ok", "focus=Radio_speaker", 1, false },
 +{ "S Bluetooth mic ptt row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down down", "ok", "focus=Mic_PTT", 1, false },
++{ "S Bluetooth mic source test row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down down down down", "ok", "focus=Mic_source_test", 1, false },
 +	{ "S Bluetooth audio test needs the module ready", "ok 7 up up ok ok bt-state:1 down down down down down down down down down down down down down down ok", "ok wait:200", "toast=Bluetooth_not_ready", 1, false },
  	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
  	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },
