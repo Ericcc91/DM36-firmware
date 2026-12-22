@@ -652,4 +652,69 @@ edit('boards/dm32/radio_dm32.c', [
 	 'void radio_bt_mic_select(bool bt)\n{\n\thrc_pin_write(0x52, bt);\n}\n\nvoid radio_speaker_mute(bool on)\n{'),
 ])
 
+# ---- BT mic gain (the module's AT+MICGAIN, sent once per connection and again when the row changes) and pin 0x52 only while transmitting ----
+# The gain lives in settings_t's unused reserved_pin[0]: 0 = the default (15), n = gain n - 1
+edit('core/settings/settings.h', [
+	('\tuint8_t reserved_pin[2];',
+	 '\tuint8_t bt_mic_gain;\t// Settings > Bluetooth > BT mic gain: 0 = the default 15, n = gain n - 1 (the module\'s MICGAIN, 0..31)\n\tuint8_t reserved_pin;'),
+	('void settings_set_bt_ptt(bool on, uint32_t now_ms);',
+	 'void settings_set_bt_ptt(bool on, uint32_t now_ms);\nuint8_t settings_bt_mic_gain(void);\t// Bluetooth: the speaker mic\'s microphone gain 0..31\nvoid settings_set_bt_mic_gain(uint8_t gain, uint32_t now_ms);'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'uint8_t settings_bt_mic_gain(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tuint8_t v = live.bt_mic_gain;\n\tstorage_quick_unlock();\n\treturn v == 0 || v > 32 ? 15 : (uint8_t)(v - 1u);\n}\n\n'
+	 'void settings_set_bt_mic_gain(uint8_t gain, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
+	 '\tst->bt_mic_gain = (uint8_t)((gain > 31 ? 31 : gain) + 1u);\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+edit('drivers/bt/atmodule/atmodule.h', [
+	('void atmodule_stream_policy(',
+	 'void atmodule_stream_mic_gain(uint8_t gain);\t// the module\'s MICGAIN 0..31 (sent on connect, and again when it changes)\nvoid atmodule_stream_policy('),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static uint8_t pol_step, pol_vol_done = 0xff;',
+	 'static uint8_t pol_step, pol_vol_done = 0xff, pol_mic_done = 0xff;\nstatic volatile uint8_t pol_mic = 15;'),
+	('void atmodule_stream_policy(uint8_t mode, uint8_t volume, bool receiving)\n{',
+	 'void atmodule_stream_mic_gain(uint8_t gain)\n{\n\tpol_mic = gain > 31 ? 31 : gain;\n}\n\nvoid atmodule_stream_policy(uint8_t mode, uint8_t volume, bool receiving)\n{'),
+	('\t\tpol_vol_done = 0xff;\n\t\treturn;', '\t\tpol_vol_done = 0xff;\n\t\tpol_mic_done = 0xff;\n\t\treturn;'),
+	('\tuint8_t mode = pol_mode, vol = pol_vol;\n', '\tuint8_t mode = pol_mode, vol = pol_vol, mic = pol_mic;\n'),
+	('\t} else if (pol_step == 0) {\n\t\tc = "AT+MICGAIN=15";\n',
+	 '\t} else if (pol_step == 0) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+MICGAIN=%u", (unsigned)mic);\n\t\tc = cmd;\n'),
+	('\t} else if (pol_vol_done != vol) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+SPKGAIN=%u", (unsigned)vol);\n\t\tc = cmd;\n',
+	 '\t} else if (pol_vol_done != vol) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+SPKGAIN=%u", (unsigned)vol);\n\t\tc = cmd;\n'
+	 '\t} else if (pol_mic_done != mic) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+MICGAIN=%u", (unsigned)mic);\n\t\tc = cmd;\n'),
+	('\taudio_next = now + 250u;\n\tif (strcmp(c, "AT+AUDIO=1") == 0) {',
+	 '\taudio_next = now + 250u;\n\tif (strncmp(c, "AT+MICGAIN=", 11) == 0) {\n\t\tpol_mic_done = mic;\n\t}\n\tif (strcmp(c, "AT+AUDIO=1") == 0) {'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n',
+	 '\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n\tUI_SET_BT_MICGAIN,\t// the speaker mic\'s microphone gain 0..31 (the module\'s MICGAIN)\n'),
+	('void radio_bt_mic_select(bool bt);',
+	 'void ui_svc_bluetooth_tx_state(bool transmitting);\t// the radio is transmitting (the Bluetooth mic feeds it only then)\nvoid radio_bt_mic_select(bool bt);'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void radio_bt_mic_select(bool bt) { (void)bt; }',
+	 'WEAK void radio_bt_mic_select(bool bt) { (void)bt; }\nWEAK void ui_svc_bluetooth_tx_state(bool transmitting) { (void)transmitting; }'),
+])
+edit('core/ui/ui.c', [
+	('\t\tui_svc_bluetooth_audio_poll(view.state == RS_RX);',
+	 '\t\tui_svc_bluetooth_tx_state(view.state == RS_TX);\n\t\tui_svc_bluetooth_audio_poll(view.state == RS_RX);'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n\tcase UI_SET_BT_MICGAIN:\n\t\treturn settings_bt_mic_gain();\n'),
+	('\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n',
+	 '\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n\tcase UI_SET_BT_MICGAIN:\n\t\tsettings_set_bt_mic_gain((uint8_t)(value < 0 ? 0 : value), hal_millis());\n\t\treturn true;\n'),
+	('void ui_svc_bluetooth_audio_poll(bool receiving)\n{\n',
+	 'static bool radio_tx;\n\nvoid ui_svc_bluetooth_tx_state(bool transmitting)\n{\n\tradio_tx = transmitting;\n}\n\nvoid ui_svc_bluetooth_audio_poll(bool receiving)\n{\n'),
+	('\t\tptt_en = settings_bt_ptt();\n', '\t\tptt_en = settings_bt_ptt();\n\t\tatmodule_stream_mic_gain(settings_bt_mic_gain());\n'),
+	('\tbool src = keyed && atmodule_stream_audio_open();',
+	 '\tbool src = keyed && radio_tx && atmodule_stream_audio_open();'),
+])
+edit('core/ui/ui_menus.c', [
+	('UI_SET_BT_PTT, v_btptt, n_btptt),\n};',
+	 'UI_SET_BT_PTT, v_btptt, n_btptt),\n\tNUMBER(TRN(SET_ROW_BT_MIC_GAIN, "BT mic gain"), "bluetooth speaker mic sensitivity transmit voice louder gain", UI_SET_BT_MICGAIN, 0, 31, 1, NULL),\n};'),
+	('s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_PTT || s->id == UI_SET_BT_MICGAIN || (s->id >= UI_SET_BT_KEY_FIRST'),
+])
+
 print('bluetooth audio test applied')
