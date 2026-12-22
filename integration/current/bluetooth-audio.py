@@ -915,7 +915,7 @@ edit('core/ui/ui_svc_storage.c', [
 	 '\tif ((settings_bt_audio() & 3u) != 1u || !atmodule_stream_peer_present() || atmodule_stream_audio_open()) {\n\t\treturn 0;\n\t}\n'
 	 '\twake_until = hal_millis() + 3500u;\t// the link opens now; the sound follows once it is open\n\treturn 3000u;\n}\n'),
 	('\tbool quiet = src;',
-	 '\tui_svc_voice_flush(open_at != 0u && (int32_t)(now - open_at) >= 50);\n'
+	 '\tui_svc_voice_flush(open_at != 0u && (int32_t)(now - open_at) >= 100);\n'
 	 '\tif (own_sound() || (int32_t)(now - wake_until) < 0) {\t// the radio\'s tones and voice reach the mic on "on receive" too\n'
 	 '\t\tsound_until = now + 300u;\n\t}\n'
 	 '\tbool snd = (int32_t)(now - sound_until) < 0;\n'
