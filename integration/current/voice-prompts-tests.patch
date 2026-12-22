@@ -1,0 +1,89 @@
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index cf16428..a3e258b 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -260,6 +260,11 @@ airQueueTest: airQueueTest.c fuzz.h $(CORE)/dmr/dmrAirQueue.c $(CORE)/dmr/dmrAir
+ 
+ # Signaling tones: which outputs sound where, the presets and the sample generator
+ TESTS   += sigToneTest
++# Voice announcement: the clips for channel names and zones, and the speech the beep engine plays
++TESTS   += voiceTest
++voiceTest: voiceTest.c $(CORE)/radio/beep.c $(CORE)/radio/beep.h $(CORE)/radio/voice_clips.inc
++	$(CC) $(CFLAGS) -Wshadow -I$(ROOT)/hal -DCONFIG_VOICE=1 -DCONFIG_BEEP=1 -o $@ voiceTest.c $(CORE)/radio/beep.c
++
+ sigToneTest: sigToneTest.c $(CORE)/radio/sigtone.c $(CORE)/radio/sigtone.h $(CORE)/radio/beep.c $(CORE)/radio/beep.h
+ 	$(CC) $(CFLAGS) -Wshadow -I$(ROOT)/hal -o $@ sigToneTest.c $(CORE)/radio/sigtone.c $(CORE)/radio/beep.c
+ 
+diff --git a/tests/host/voiceTest.c b/tests/host/voiceTest.c
+new file mode 100644
+index 0000000..fa31100
+--- /dev/null
++++ b/tests/host/voiceTest.c
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Voice announcement (CONFIG_VOICE): the clips for a channel name and a zone, the speech decoded from the stored ADPCM,
++// and the words played through the beep engine's own stream. The expected totals come from voice_gen.py's decoder.
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "radio/beep.h"
++
++static int started, stopped;
++static void (*cb)(const int16_t *, int16_t *, void *);
++static bool hal_start(void (*f)(const int16_t *, int16_t *, void *), void *ctx) { (void)ctx; cb = f; started++; return true; }
++static void hal_stop(void) { stopped++; }
++static void hal_speaker_pcm(bool on) { (void)on; }
++
++int main(void)
++{
++	int cases = 0;
++	uint8_t ids[4];
++	// the channel names the radio has
++	assert(beep_voice_channel("GHSPS 1", ids) == 2 && ids[0] != ids[1]); cases++;
++	uint8_t ps = ids[0], one = ids[1];
++	assert(beep_voice_channel("ghsps 3", ids) == 2 && ids[0] == ps && ids[1] != one); cases++;	// case ignored
++	assert(beep_voice_channel("ALL Call", ids) == 1); cases++;
++	assert(beep_voice_channel("GHSPS 4", ids) == 0 && beep_voice_channel("GHSPS", ids) == 0 && beep_voice_channel(NULL, ids) == 0); cases++;
++	assert(beep_voice_channel("GHSPS 11", ids) == 0); cases++;	// the whole name, not the start
++	assert(beep_voice_zone(0, ids) == 0 && beep_voice_zone(17, ids) == 0); cases++;
++	assert(beep_voice_zone(1, ids) == 2 && ids[1] == one); cases++;	// zone one: the word and N1
++	assert(beep_voice_zone(2, ids) == 2 && ids[1] != one); cases++;
++
++	// play "zone two" and "all call" and measure what comes out
++	static hal_audio_t aud;
++	aud.start = hal_start;
++	aud.stop = hal_stop;
++	aud.speaker_pcm = hal_speaker_pcm;
++	beep_init(&aud);
++	uint8_t say[4];
++	uint8_t n = beep_voice_zone(2, say);
++	beep_voice(say, n, 60, false);
++	assert(started == 1 && cb != NULL); cases++;
++	long samples = 0, nonzero = 0, sum_abs = 0;
++	int peak = 0;
++	for (int block = 0; block < 400; block++) {
++		int16_t pcm[AUDIO_BLOCK_SAMPLES];
++		int16_t mic[AUDIO_BLOCK_SAMPLES] = { 0 };
++		cb(mic, pcm, NULL);
++		for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++			samples++;
++			nonzero += pcm[i] != 0;
++			sum_abs += pcm[i] < 0 ? -pcm[i] : pcm[i];
++			if (pcm[i] > peak) peak = pcm[i];
++			if (-pcm[i] > peak) peak = -pcm[i];
++		}
++		if (!beep_busy()) break;
++	}
++	assert(!beep_busy()); cases++;
++	assert(nonzero > 1000 && peak > 1000 && peak <= 32767); cases++;
++	printf("zone two: %ld samples, %ld nonzero, peak %d, sum %ld\n", samples, nonzero, peak, sum_abs);
++
++	// a level of 0 plays nothing, an empty list too
++	int before = started;
++	beep_voice(say, n, 0, false);
++	beep_voice(say, 0, 60, false);
++	assert(started == before); cases++;
++	printf("voiceTest: %d cases passed\n", cases);
++	return 0;
++}

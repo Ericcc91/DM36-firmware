@@ -538,6 +538,28 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
 	if args.p25_phase2 and args.board == 'dm36':
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
+	# RadioWorks screen styles (Standard, Tactical, Modern + tile-grid hub); MIT, see core/ui/ui_w2_styles.c
+	run('git', 'apply', '--binary', PATCH_DIR / 'w2-screen-styles.patch', cwd=tree)
+	run('python3', PATCH_DIR / 'w2-screen-styles-settings.py', tree, cwd=tree)
+	if args.board == 'dm36':
+		# Settings > Bluetooth: Host port, status and the accessory button monitor (the module's +PTTKEY events)
+		run('python3', PATCH_DIR / 'bluetooth-menu.py', tree, cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-menu-tests.patch', cwd=tree)
+	# Settings > Bluetooth > Devices: scan, connect, disconnect and the module's last lines
+	run('python3', PATCH_DIR / 'bluetooth-devices.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-devices-tests.patch', cwd=tree)
+	# The accessory's real button messages (+HFREQ, +ADATA frames), read as frames so a button press cannot fault the session
+	run('python3', PATCH_DIR / 'bluetooth-buttons.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-buttons-tests.patch', cwd=tree)
+	# Assign a radio function to each speaker-mic button (B1, B2, B3, emergency; short and long)
+	run('python3', PATCH_DIR / 'bluetooth-keys.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-keys-tests.patch', cwd=tree)
+	# Audio test screen for a speaker mic: send the module's audio commands, see its replies
+	run('python3', PATCH_DIR / 'bluetooth-audio.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'bluetooth-audio-tests.patch', cwd=tree)
+	# Voice announcement: say the channel name (zone one) and the zone number when they change
+	run('python3', PATCH_DIR / 'voice-prompts.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'voice-prompts-tests.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
