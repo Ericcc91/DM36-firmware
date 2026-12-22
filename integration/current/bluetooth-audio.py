@@ -895,12 +895,12 @@ edit('core/radio/beep.c', [
 edit('core/ui/ui_svc.h', [
 	('bool ui_svc_emergency_hot_mic(void);\t// the emergency call is keyed by itself',
 	 'bool ui_svc_emergency_hot_mic(void);\t// the emergency call is keyed by itself\n'
-	 'uint32_t ui_svc_bluetooth_wake(void);\t// ms to wait before a sound of the radio: a speaker mic on "on receive" opens its audio link first (0: none)\n'
-	 'void ui_svc_voice_flush(void);\t// a spoken name that waited for the link is started once its time has come'),
+	 'uint32_t ui_svc_bluetooth_wake(void);\t// the longest wait (ms) before a sound of the radio: a speaker mic on "on receive" opens its audio link first (0: none)\n'
+	 'void ui_svc_voice_flush(bool link_ready);\t// a spoken name that waited for the audio link starts once the link has been open a moment (or after 3 s)'),
 ])
 edit('core/ui/ui_svc_stub.c', [
 	('WEAK void radio_speaker_mute(bool on) { (void)on; }',
-	 'WEAK void radio_speaker_mute(bool on) { (void)on; }\nWEAK uint32_t ui_svc_bluetooth_wake(void) { return 0; }\nWEAK void ui_svc_voice_flush(void) { }'),
+	 'WEAK void radio_speaker_mute(bool on) { (void)on; }\nWEAK uint32_t ui_svc_bluetooth_wake(void) { return 0; }\nWEAK void ui_svc_voice_flush(bool link_ready) { (void)link_ready; }'),
 ])
 edit('core/ui/ui_svc_storage.c', [
 	('#include "radio/ref_trim.h"\n',
@@ -913,9 +913,9 @@ edit('core/ui/ui_svc_storage.c', [
 	 '#if CONFIG_BEEP\n\treturn beep_busy() && beep_current() != BEEP_KEY;\n#else\n\treturn false;\n#endif\n}\n\n'
 	 'uint32_t ui_svc_bluetooth_wake(void)\n{\n'
 	 '\tif ((settings_bt_audio() & 3u) != 1u || !atmodule_stream_peer_present() || atmodule_stream_audio_open()) {\n\t\treturn 0;\n\t}\n'
-	 '\twake_until = hal_millis() + 700u;\t// the link opens now; the sound follows 300 ms later\n\treturn 300u;\n}\n'),
+	 '\twake_until = hal_millis() + 3500u;\t// the link opens now; the sound follows once it is open\n\treturn 3000u;\n}\n'),
 	('\tbool quiet = src;',
-	 '\tui_svc_voice_flush();\n'
+	 '\tui_svc_voice_flush(open_at != 0u && (int32_t)(now - open_at) >= 50);\n'
 	 '\tif (own_sound() || (int32_t)(now - wake_until) < 0) {\t// the radio\'s tones and voice reach the mic on "on receive" too\n'
 	 '\t\tsound_until = now + 300u;\n\t}\n'
 	 '\tbool snd = (int32_t)(now - sound_until) < 0;\n'

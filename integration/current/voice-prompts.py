@@ -194,7 +194,7 @@ edit('core/ui/ui_svc_radio.c', [
 	 '\tif (wait != 0) {\t// a speaker mic on "on receive": its audio link opens first, the name follows\n'
 	 '\t\tvo_packed = packed;\n\t\tvo_due = hal_millis() + wait;\n\t\tvo_wait = true;\n\t\treturn;\n\t}\n'
 	 '\tvo_wait = false;\n\tradio_req_voice(packed);\n}\n\n'
-	 'void ui_svc_voice_flush(void)\n{\n\tif (vo_wait && (int32_t)(hal_millis() - vo_due) >= 0) {\n\t\tvo_wait = false;\n\t\tradio_req_voice(vo_packed);\n\t}\n}\n#endif\n\n'
+	 'void ui_svc_voice_flush(bool link_ready)\n{\n\tif (vo_wait && (link_ready || (int32_t)(hal_millis() - vo_due) >= 0)) {\n\t\tvo_wait = false;\n\t\tradio_req_voice(vo_packed);\n\t}\n}\n#endif\n\n'
 	 '#if CONFIG_BEEP\nvoid ui_svc_beep(uint8_t beep)'),
 ])
 edit('core/ui/ui_app.c', [
