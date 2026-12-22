@@ -407,7 +407,7 @@ edit('core/ui/ui_svc_storage.c', [
 ])
 edit('core/ui/ui.c', [
 	('\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n',
-	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n\t\tui_svc_bluetooth_audio_poll(ui_svc_view.state == RS_RX);\n#endif\n\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n'),
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n\t\tui_svc_bluetooth_audio_poll(view.state == RS_RX);\n#endif\n\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n'),
 ])
 edit('core/ui/ui_menus.c', [
 	('KEYFN_MONITOR_TOGGLE, KEYFN_SCAN_SKIP };', 'KEYFN_MONITOR_TOGGLE, KEYFN_SCAN_SKIP, UI_BTFN_VOL_UP, UI_BTFN_VOL_DOWN };'),
