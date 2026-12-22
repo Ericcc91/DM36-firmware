@@ -424,4 +424,38 @@ edit('core/ui/ui_menus.c', [
 	 '(s->id == UI_SET_HOST_PORT || s->id == UI_SET_BT_AUDIO || (s->id >= UI_SET_BT_KEY_FIRST && s->id <= UI_SET_BT_KEY_LAST))) ||\n'
 	 '\t    (s->type == ST_NUMBER && s->id == UI_SET_BT_VOLUME) ||'),
 ])
+
+# ---- mic volume buttons and a shorter receive tail ----
+# With a call audio link up the mic turns B1 and B2 into its own volume keys: B1 sends C:FN3=P, C:FN3=R, C:VP*, B2 sends
+# C:FN2=P, C:FN2=R, C:VM* (no =SHORT), seen on hardware. The two frames step the mic volume, whatever B1 and B2 are assigned to.
+edit('drivers/bt/atmodule/atmodule.c', [
+	('\t} else if (strcmp(t, "C:SOS*") == 0) {\n\t\tkey_push(s, 8);\n\t}\n',
+	 '\t} else if (strcmp(t, "C:SOS*") == 0) {\n\t\tkey_push(s, 8);\n\t} else if (strcmp(t, "C:VP*") == 0) {\n\t\tkey_push(s, 9);\n'
+	 '\t} else if (strcmp(t, "C:VM*") == 0) {\n\t\tkey_push(s, 10);\n\t}\n'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tif (code == 0 || code > 8) {\n\t\treturn ACT_NONE;\n\t}\n',
+	 '\tif (code == 9 || code == 10) {\t// the mic\'s own volume keys\n\t\tbt_volume_step(code == 9 ? 2 : -2);\n\t\treturn ACT_NONE;\n\t}\n'
+	 '\tif (code == 0 || code > 8) {\n\t\treturn ACT_NONE;\n\t}\n'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('#define POL_TAIL_MS 1500u', '#define POL_TAIL_MS 1u\t// the audio link closes as soon as the radio stops receiving'),
+])
+
+
+# ---- two more probe rows: speaker gain above 31, to find whether the module takes a larger value than the menu offers ----
+edit('drivers/bt/atmodule/atmodule.h', [
+	('#define ATMODULE_AUDIO_SEQS 16', '#define ATMODULE_AUDIO_SEQS 18'),
+])
+edit('drivers/bt/atmodule/atmodule.c', [
+	('"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31",\n', '"AT+SPKGAIN=5", "AT+SPKGAIN=15", "AT+SPKGAIN=31", "AT+SPKGAIN=47", "AT+SPKGAIN=63",\n'),
+	('{ 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n',
+	 '{ 13, 0xff }, { 14, 0xff },\t// mic off, speaker off, audio off, speaker gain 5, 15, 31\n\t{ 15, 0xff }, { 16, 0xff },\t// speaker gain 47, 63\n'),
+])
+edit('core/ui/ui_menus.c', [
+	('{ TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n};',
+	 '{ TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n'
+	 '\t{ TRN(BT_AUDIO_SPKG_47, "Speaker gain 47"), "SPKGAIN=47" }, { TRN(BT_AUDIO_SPKG_63, "Speaker gain 63"), "SPKGAIN=63" },\n};'),
+])
+
 print('bluetooth audio test applied')
