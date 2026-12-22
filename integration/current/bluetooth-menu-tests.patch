@@ -1,0 +1,128 @@
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+index a10cfce..9d7aa05 100644
+--- a/tests/host/atmoduleTest.c
++++ b/tests/host/atmoduleTest.c
+@@ -108,10 +108,15 @@ static void lifecycle(void)
+ 	profile.data_profile = NULL;
+ 	connect_data(); feed("+PTTKEY:1\r\n+PTTKEY:0\r\n+PTTKEY:3\r\n+PTTKEY:6\r\n+PTTBATT:100\r\n");
+ 	assert(s.counts.ptt == 5 && s.rx_len == s.rx_at && s.tx_len == 0 && out_len == 0); cases++;
++	assert(s.last_key == 6 && s.battery == 100); cases++;	// the last button code and the accessory battery are kept
++	feed("+PTTKEY:x\r\n+PTTKEY:\r\n+PTTBATT:250\r\n");	// not a number: the last good key stays; a battery past 100 is none
++	assert(s.last_key == 6 && s.battery == -1 && s.counts.ptt == 8); cases++;
++	feed("+PTTKEY:12\r\n"); assert(s.last_key == 12); cases++;
+ 	feed("+READY\r\n"); assert(s.state == ATMODULE_IDENTIFYING && s.rx_len == 0);
+ 	tick(0); feed("OK\r\n+VER:test\r\n"); assert(s.state == ATMODULE_IDLE); cases++;
+ 	atmodule_disable(&s, now); assert(!power && s.state == ATMODULE_DISABLED);
+ 	assert(atmodule_enable(&s, now)); tick(19); assert(!power); tick(1); assert(power); cases++;
++	assert(s.last_key == -1 && s.battery == -1); cases++;	// a new module session starts with nothing reported
+ 	atmodule_disable(&s, now); profile.tx_limit = 509; assert(!atmodule_enable(&s, now));
+ 	profile.tx_limit = 0; assert(!atmodule_enable(&s, now)); cases++;
+ }
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index f72bf35..8328087 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -785,6 +785,8 @@ bool radio_req_dmr_replay(radio_dmr_replay_cmd_t cmd)
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+ static ui_bluetooth_state_t sim_bt_state;
+ ui_bluetooth_state_t ui_svc_bluetooth_state(void) { return sim_bt_state; }
++static ui_bt_accessory_t sim_bt_acc = { -1, -1, 0 };
++void ui_svc_bluetooth_accessory(ui_bt_accessory_t *a) { *a = sim_bt_acc; }
+ #endif
+ 
+ int32_t ui_svc_setting_get(uint8_t id)
+@@ -3190,6 +3192,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_AUTO_LOCK_S, 0);
+ 	ui_svc_setting_set(UI_SET_ARS_SERVER, 0);
+ 	ui_svc_setting_set(UI_SET_IP_GATEWAY, 0);
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++#endif
+ 	ui_svc_setting_set(UI_SET_HOST_PORT, 0);
+ 	ui_svc_setting_set(UI_SET_PTT_LOCKED, 1);
+ 	for (uint8_t id = UI_SET_CALL_END_TONE; id <= UI_SET_EMERGENCY_TONE; id++) {
+@@ -4293,6 +4298,18 @@ static bool run_token(char *t, char *err, size_t len)
+ 		return true;
+ 	}
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	if (strcmp(t, "bt-key") == 0 && arg != NULL) {	// bt-key:N, an accessory +PTTKEY:N
++		sim_bt_acc.key = (int16_t)atoi(arg);
++		sim_bt_acc.events++;
++		advance(20);
++		return true;
++	}
++	if (strcmp(t, "bt-batt") == 0 && arg != NULL) {	// bt-batt:N, an accessory +PTTBATT:N
++		sim_bt_acc.battery = (int16_t)atoi(arg);
++		sim_bt_acc.events++;
++		advance(20);
++		return true;
++	}
+ 	if (strcmp(t, "bt-state") == 0 && arg != NULL) {
+ 		int s = atoi(arg);
+ 		if (s < UI_BT_OFF || s > UI_BT_FAULT)
+@@ -4303,7 +4320,10 @@ static bool run_token(char *t, char *err, size_t len)
+ 	}
+ #endif
+ 	if (strcmp(t, "reboot") == 0) {		// power off and on: the screens start over, the settings stay
+-		ui_svc_setting_set(UI_SET_HOST_PORT, 0);	// the transport choice lasts only this boot
++	#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++#endif
++	ui_svc_setting_set(UI_SET_HOST_PORT, 0);	// the transport choice lasts only this boot
+ 		to_selected();	// the saved position is the selected channel's (radio-features.md 2.1)
+ 		view.scan = 0;
+ 		ui_app_init();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 30670b9..4011a7a 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1095,22 +1095,27 @@ static const flow_t flows[] = {
+ 	{ "S DMR ID: the refused digit isn't kept", "ok 7 0 ok", "1 6 7 7 6 4 1 6 ok", "set76=1677641", 9, false },
+ 	{ "S DMR ID 0 is refused", "ok 7 0 ok 3 1 ok", "0 ok", "set76=31 toast=IDs_start screen=dmr-id", 2, false },
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+-	{ "S host port defaults to cable", "", "ok 7 6 up up up wait:1000", "screen=group focus=Host_port hostport=0", 6, false },
+-	{ "S host port Bluetooth", "ok 7 6 up up up", "ok wait:1000", "screen=group focus=Host_port hostport=1", 1, false },
+-	{ "S host port cable recovery", "ok 7 6 up up up ok", "ok wait:1000", "screen=group focus=Host_port hostport=0", 1, false },
+-	{ "S host port restart returns to cable", "ok 7 6 up up up ok", "reboot ok 7 6 up up up wait:1000",
++	{ "S host port defaults to cable", "", "ok 7 up up ok wait:1000", "screen=group focus=Host_port hostport=0", 6, false },
++	{ "S host port Bluetooth", "ok 7 up up ok", "ok wait:1000", "screen=group focus=Host_port hostport=1", 1, false },
++	{ "S host port cable recovery", "ok 7 up up ok ok", "ok wait:1000", "screen=group focus=Host_port hostport=0", 1, false },
++	{ "S host port restart returns to cable", "ok 7 up up ok ok", "reboot ok 7 up up ok wait:1000",
+ 	  "screen=group focus=Host_port hostport=0", 6, false },
+-	{ "S Bluetooth status is off at boot", "", "ok 7 6 up up ok", "focus=Bluetooth_status toast=Off hostport=0", 6, false },
+-	{ "S Bluetooth selection is not a connected peer", "ok 7 6 up up up ok", "down ok",
++	{ "S Bluetooth status is off at boot", "", "ok 7 up up ok down ok", "focus=Bluetooth_status toast=Off hostport=0", 7, false },
++	{ "S Bluetooth selection is not a connected peer", "ok 7 up up ok ok", "down ok",
+ 	  "focus=Bluetooth_status toast=Starting hostport=1", 2, false },
+-	{ "S Bluetooth status identifying", "ok 7 6 up up up ok down", "bt-state:2 wait:1000",
++	{ "S Bluetooth status identifying", "ok 7 up up ok ok down", "bt-state:2 wait:1000",
+ 	  "focus=Bluetooth_status shows=Identifying hostport=1", 0, false },
+-	{ "S Bluetooth status ready", "ok 7 6 up up up ok down", "bt-state:3 wait:1000",
++	{ "S Bluetooth status ready", "ok 7 up up ok ok down", "bt-state:3 wait:1000",
+ 	  "focus=Bluetooth_status shows=Ready hostport=1", 0, false },
+-	{ "S Bluetooth status connected", "ok 7 6 up up up ok down", "bt-state:4 wait:1000",
++	{ "S Bluetooth status connected", "ok 7 up up ok ok down", "bt-state:4 wait:1000",
+ 	  "focus=Bluetooth_status shows=Connected hostport=1", 0, false },
+-	{ "S Bluetooth status fault", "ok 7 6 up up up ok down", "bt-state:5 wait:1000",
++	{ "S Bluetooth status fault", "ok 7 up up ok ok down", "bt-state:5 wait:1000",
+ 	  "focus=Bluetooth_status shows=Fault hostport=1", 0, false },
++	{ "S accessory last button is empty at first", "ok 7 up up ok ok down down", "wait:1000", "focus=Last_button shows=- hostport=1", 0, false },
++	{ "S accessory last button", "ok 7 up up ok ok down down", "bt-key:3 wait:1000", "focus=Last_button shows=3 hostport=1", 0, false },
++	{ "S accessory button events counted", "ok 7 up up ok ok down down down", "bt-key:1 bt-key:0 wait:1000", "focus=Button_events shows=2 hostport=1", 0, false },
++	{ "S accessory battery", "ok 7 up up ok ok down down down down", "bt-batt:80 wait:1000", "focus=Accessory_battery shows=80% hostport=1", 0, false },
++	{ "S accessory rows need the module on", "", "ok 7 up up ok down down ok", "focus=Last_button toast=Host_port_must hostport=0", 8, false },
+ #endif
+ 	// Data services (Settings > Connections, the last row; set86 ARS server, set87 IP gateway, the codeplug's settings
+ 	// area): typed as the DMR ID, 0 turns the service off
+@@ -1820,7 +1825,11 @@ static const flow_t flows_f[] = {
+ 	  "writes=1 toast=Saved_channel_3", 1, true },
+ #endif
+ 	// No programmable keys: the Keys group ends at its three general rows (ui.md 3.1)
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	{ "F no key rows without keys", "ok up ok up up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },	// one group more (Bluetooth)
++#else
+ 	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++#endif
+ #if CONFIG_ZONE_EDIT
+ 	// No CONTEXT: long OK opens a zone's list in Zones and Channel actions in the list (information-architecture 7.5)
+ 	{ "F 23 move the channel in use down", "", "ok down down down down ok long:ok long:ok down ok",
