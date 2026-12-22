@@ -46,7 +46,7 @@ jobs:
           python3 tools/build_current.py --board dm36 --tree "$TREE" --p25-phase2 --jobs 4
           git -C "$TREE" fetch -q --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
           cd "$TREE"
-          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- RFOUNDRY_PRESET=custom CONFIG_P25=y CONFIG_P25_TRUNK=y CONFIG_DMR_REPLAY=n CONFIG_AIR_RAW=n CONFIG_NET_HTTP=n CONFIG_SFR=n CONFIG_DSTAR=y CONFIG_M17=n CONFIG_MDC1200=y CONFIG_MONITOR_SCAN=y CONFIG_CW=y CONFIG_SATELLITE_TLE=n"
+          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- RFOUNDRY_PRESET=custom CONFIG_P25=y CONFIG_P25_TRUNK=y CONFIG_DMR_REPLAY=n CONFIG_AIR_RAW=n CONFIG_NET_HTTP=n CONFIG_SFR=n CONFIG_DSTAR=n CONFIG_M17=n CONFIG_MDC1200=y CONFIG_MONITOR_SCAN=y CONFIG_CW=y CONFIG_SATELLITE_TLE=n"
           python3 tools/release.py --board dm36 --version "${GITHUB_SHA:0:8}-p25p2" --git "$GITHUB_SHA"
           python3 "$GITHUB_WORKSPACE/tools/package_p25_phase2.py" --source dist --out dist \
             --board dm36 --git "$GITHUB_SHA"
@@ -110,7 +110,7 @@ jobs:
       - name: Package bench image
         working-directory: build/dm36
         run: |
-          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=y"
+          export MAKEFLAGS="CROSS=$GITHUB_WORKSPACE/toolchain/bin/csky-elf- CONFIG_M17=y CONFIG_MDC1200=y CONFIG_DSTAR=n"
           git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE" "$GITHUB_SHA"
           python3 tools/release.py --board dm36 --version "bringup-${GITHUB_SHA:0:8}" --git "$GITHUB_SHA"
           (cd dist && sha256sum --check SHA256SUMS)
