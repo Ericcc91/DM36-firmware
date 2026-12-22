@@ -539,4 +539,63 @@ edit('core/ui/ui_menus.c', [
 	('s->id == UI_SET_BT_AUDIO || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_AUDIO || s->id == UI_SET_BT_SPK || (s->id >= UI_SET_BT_KEY_FIRST'),
 ])
 
+# ---- Mic PTT: the speaker mic's PTT button keys the radio (Settings > Bluetooth > Mic PTT, default Off) ----
+# Flag: w2_extras bit 3. Keying goes through input_inject_ptt (the same path the web control uses), which lets go by itself
+# after INPUT_INJECT_MAX_MS, so one press can never hold the transmitter longer than that. A lost link, a disconnect or
+# switching the row off releases it at once (the driver clears its PTT state when the link drops).
+edit('drivers/bt/atmodule/atmodule.h', [
+	('bool atmodule_stream_peer_present(void);',
+	 'bool atmodule_stream_peer_present(void);\nbool atmodule_stream_ptt(void);\t// a device is connected and its PTT button is down'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('bool atmodule_stream_peer_present(void)\n{\n\treturn bound && state.peer[0] != 0;\n}\n',
+	 'bool atmodule_stream_peer_present(void)\n{\n\treturn bound && state.peer[0] != 0;\n}\n\nbool atmodule_stream_ptt(void)\n{\n\treturn bound && state.peer[0] != 0 && state.ptt_down;\n}\n'),
+])
+edit('core/settings/settings.h', [
+	('void settings_set_bt_spk_off(bool off, uint32_t now_ms);',
+	 'void settings_set_bt_spk_off(bool off, uint32_t now_ms);\nbool settings_bt_ptt(void);\t// Bluetooth: the speaker mic\'s PTT button keys the radio\nvoid settings_set_bt_ptt(bool on, uint32_t now_ms);'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'bool settings_bt_ptt(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tbool on = (live.w2_extras & 8u) != 0;\n\tstorage_quick_unlock();\n\treturn on;\n}\n\n'
+	 'void settings_set_bt_ptt(bool on, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n'
+	 '\tst->w2_extras = (uint8_t)(on ? (st->w2_extras | 8u) : (st->w2_extras & ~8u));\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_SPK,\t// the radio\'s speaker: 0 Normal, 1 off while a mic is connected with its audio on\n',
+	 '\tUI_SET_BT_SPK,\t// the radio\'s speaker: 0 Normal, 1 off while a mic is connected with its audio on\n\tUI_SET_BT_PTT,\t// the speaker mic\'s PTT button keys the radio: 0 Off, 1 On\n'),
+	('void radio_speaker_mute(bool on);',
+	 'void radio_accessory_ptt(bool down);\t// key or release the radio for the speaker mic (bounded: it lets go by itself)\nvoid radio_speaker_mute(bool on);'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void radio_speaker_mute(bool on) { (void)on; }',
+	 'WEAK void radio_speaker_mute(bool on) { (void)on; }\nWEAK void radio_accessory_ptt(bool down) { (void)down; }'),
+])
+edit('core/ui/ui_svc_radio.c', [
+	('#include "input/input.h"',
+	 '#include "input/input.h"\n\nvoid radio_accessory_ptt(bool down)\n{\n\t(void)input_inject_ptt(down, 0);\n}\n'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\tcase UI_SET_BT_SPK:\n\t\treturn settings_bt_spk_off() ? 1 : 0;\n',
+	 '\tcase UI_SET_BT_SPK:\n\t\treturn settings_bt_spk_off() ? 1 : 0;\n\tcase UI_SET_BT_PTT:\n\t\treturn settings_bt_ptt() ? 1 : 0;\n'),
+	('\tcase UI_SET_BT_SPK:\n\t\tsettings_set_bt_spk_off(value == 1, hal_millis());\n\t\treturn true;\n',
+	 '\tcase UI_SET_BT_SPK:\n\t\tsettings_set_bt_spk_off(value == 1, hal_millis());\n\t\treturn true;\n\tcase UI_SET_BT_PTT:\n\t\tsettings_set_bt_ptt(value == 1, hal_millis());\n\t\treturn true;\n'),
+	('\tstatic bool muted;\n\tuint32_t now = hal_millis();\n',
+	 '\tstatic bool muted, ptt_en, keyed;\n\tuint32_t now = hal_millis();\n'),
+	('\t\tbool mute = (cfg & 3u) != 0 && atmodule_stream_peer_present() && settings_bt_spk_off();\n',
+	 '\t\tptt_en = settings_bt_ptt();\n\t\tbool mute = (cfg & 3u) != 0 && atmodule_stream_peer_present() && settings_bt_spk_off();\n'),
+	('\tatmodule_stream_policy((uint8_t)(cfg & 3u),',
+	 '\tbool want = ptt_en && atmodule_stream_ptt();\n\tif (want != keyed) {\t// a press keys the radio, a release, a lost link or switching the row off lets go\n\t\tkeyed = want;\n\t\tradio_accessory_ptt(want);\n\t}\n\tatmodule_stream_policy((uint8_t)(cfg & 3u),'),
+])
+edit('core/ui/ui_menus.c', [
+	('static const int16_t v_btaudio[] = { 0, 1, 2 };',
+	 'static const int16_t v_btptt[] = { 0, 1 };\n'
+	 'static const tr_id_t n_btptt[] = { TRN(BT_PTT_OFF, "Off"), TRN(BT_PTT_ON, "On") };\n'
+	 'static const int16_t v_btaudio[] = { 0, 1, 2 };'),
+	('UI_SET_BT_SPK, v_btspk, n_btspk),\n};',
+	 'UI_SET_BT_SPK, v_btspk, n_btspk),\n\tLIST(TRN(SET_ROW_BT_MIC_PTT, "Mic PTT"), "ptt transmit key speaker mic headset", UI_SET_BT_PTT, v_btptt, n_btptt),\n};'),
+	('s->id == UI_SET_BT_SPK || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_SPK || s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST'),
+])
+
 print('bluetooth audio test applied')
