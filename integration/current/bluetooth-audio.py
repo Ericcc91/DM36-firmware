@@ -752,4 +752,19 @@ edit('core/ui/ui_svc_storage.c', [
 	 '\tbool quiet = src;\t// silent only while the speaker mic feeds the transmitter: tones and calls at other times are heard\n'),
 ])
 
+# ---- On receive: open the speaker mic's audio first, then key, so the talk permit tone is heard ----
+# In On receive the audio link is closed until a press. The press now opens it, and the radio keys 500 ms after it is open
+# (3 s at most), so the tone plays into an open link.
+edit('core/ui/ui_svc_storage.c', [
+	('\tbool want = ptt_en && atmodule_stream_ptt();\n',
+	 '\tstatic uint32_t press_at, open_at;\n'
+	 '\tbool pressed = ptt_en && atmodule_stream_ptt();\n'
+	 '\tbool open = atmodule_stream_audio_open();\n'
+	 '\topen_at = !open ? 0u : open_at != 0u ? open_at : (now | 1u);\n'
+	 '\tpress_at = !pressed ? 0u : press_at != 0u ? press_at : (now | 1u);\n'
+	 '\t// On receive the link opens at the press: the radio keys once it has been open for 500 ms (3 s at most)\n'
+	 '\tbool want = pressed && ((cfg & 3u) != 1u || (open_at != 0u && (int32_t)(now - open_at) >= 500) || (int32_t)(now - press_at) >= 3000);\n'),
+	('| (quiet ? 128u : 0u)), receiving || keyed);', '| (quiet ? 128u : 0u)), receiving || pressed);'),
+])
+
 print('bluetooth audio test applied')
