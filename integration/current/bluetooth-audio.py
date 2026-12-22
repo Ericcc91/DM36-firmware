@@ -826,9 +826,61 @@ edit('core/ui/ui_app.c', [
 	 '\t} else if (!active && was_active) {\n\t\tif (own_screen && stack[sp].scr == SCR_EMERGENCY) {\n\t\t\tui_pop();\n\t\t}\n\t\town_screen = false;\n\t\tmic_started = false;\n\t}\n'
 	 '\twas_active = active;\n'),
 ])
+edit('core/ui/ui_svc.h', [
+	('UI_BEEP_BATTERY_LOW, UI_BEEP_CALL_ALERT } ui_beep_t;', 'UI_BEEP_BATTERY_LOW, UI_BEEP_CALL_ALERT, UI_BEEP_EMERGENCY } ui_beep_t;'),
+])
+edit('core/ui/ui_svc_radio.c', [
+	('[UI_BEEP_CALL_ALERT] = BEEP_CALL_ALERT,', '[UI_BEEP_CALL_ALERT] = BEEP_CALL_ALERT, [UI_BEEP_EMERGENCY] = BEEP_EMERGENCY,'),
+])
+edit('core/ui/ui_app.c', [
+	('\t\tif (ui_svc_emergency(true)) {\n\t\t\tmic_started = true;\n',
+	 '\t\tif (ui_svc_emergency(true)) {\n\t\t\tmic_started = true;\n\t\t\tui_svc_beep(UI_BEEP_EMERGENCY);\t// the activation tone: the radio plays it for emergencies it hears, not its own\n'),
+])
 edit('core/ui/ui_screens.c', [
 	('\tif (name != NULL && name[0] && y + L->small->h <= L->hint_y) {\n\t\tsb_init(&b, buf, sizeof buf);\n\t\tsb_str(&b, "ID ");',
 	 '\tif (name != NULL && name[0] && id != 0 && y + L->small->h <= L->hint_y) {\n\t\tsb_init(&b, buf, sizeof buf);\n\t\tsb_str(&b, "ID ");'),
+])
+
+# ---- Settings > Bluetooth in folders ----
+# Bluetooth: Host port, Bluetooth status, Devices, Accessory battery, then three folders. The folders are groups placed
+# after Advanced (the Settings list stops before them, as it does before Zone scan speed) that these rows open.
+edit('core/ui/ui_menus.c', [
+	('SA_BT_KEY, SA_BT_EVENTS, SA_BT_BATT, SA_BT_DEVICES, SA_BT_AUDIO };',
+	 'SA_BT_KEY, SA_BT_EVENTS, SA_BT_BATT, SA_BT_DEVICES, SA_BT_AUDIO, SA_BT_BUTTONS, SA_BT_SETTINGS, SA_BT_TESTING };'),
+	('\tACTION(TRN(SET_ROW_BT_LAST_BUTTON, "Last button"), "accessory speaker mic ptt key code", SA_BT_KEY),\n'
+	 '\tACTION(TRN(SET_ROW_BT_BUTTON_EVENTS, "Button events"), "accessory speaker mic count", SA_BT_EVENTS),\n'
+	 '\tACTION(TRN(SET_ROW_BT_ACCESSORY_BATTERY, "Accessory battery"), "accessory speaker mic charge", SA_BT_BATT),\n',
+	 '\tACTION(TRN(SET_ROW_BT_ACCESSORY_BATTERY, "Accessory battery"), "accessory speaker mic charge", SA_BT_BATT),\n'
+	 '\tACTION(TRN(SET_ROW_BT_BUTTONS, "Accessory buttons"), "speaker mic button programmable emergency", SA_BT_BUTTONS),\n'
+	 '\tACTION(TRN(SET_ROW_BT_SETTINGS, "Accessory settings"), "speaker mic audio volume gain ptt", SA_BT_SETTINGS),\n'
+	 '\tACTION(TRN(SET_ROW_BT_TESTING, "Testing"), "speaker mic last button events audio test", SA_BT_TESTING),\n};\n'
+	 '// Settings > Bluetooth > Accessory buttons\nstatic const set_item_t s_bt_buttons[] = {\n'),
+	('\tACTION(TRN(SET_ROW_BT_AUDIO_TEST, "Audio test"), "speaker mic headset sound microphone", SA_BT_AUDIO),\n',
+	 '};\n// Settings > Bluetooth > Accessory settings\nstatic const set_item_t s_bt_settings[] = {\n'),
+	('UI_SET_BT_MICDELAY, v_btdelay, n_btdelay),\n};\n#endif',
+	 'UI_SET_BT_MICDELAY, v_btdelay, n_btdelay),\n};\n'
+	 '// Settings > Bluetooth > Testing: for troubleshooting while the Bluetooth build is finished\nstatic const set_item_t s_bt_testing[] = {\n'
+	 '\tACTION(TRN(SET_ROW_BT_LAST_BUTTON, "Last button"), "accessory speaker mic ptt key code", SA_BT_KEY),\n'
+	 '\tACTION(TRN(SET_ROW_BT_BUTTON_EVENTS, "Button events"), "accessory speaker mic count", SA_BT_EVENTS),\n'
+	 '\tACTION(TRN(SET_ROW_BT_AUDIO_TEST, "Audio test"), "speaker mic headset sound microphone", SA_BT_AUDIO),\n};\n#endif'),
+	('#define GROUPS	(sizeof groups / sizeof groups[0])\n',
+	 '#define GROUPS	(sizeof groups / sizeof groups[0])\n'
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n#define BT_SUBS	3u\t// the Bluetooth folders, before Zone scan speed\n#else\n#define BT_SUBS	0u\n#endif\n'),
+	('\tGROUP(TRN(TOOLS_ROW_ZONE_SCAN_SPEED, "Zone scan speed"), s_zone_scan),\n',
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n'
+	 '\tGROUP(TRN(SET_ROW_BT_BUTTONS, "Accessory buttons"), s_bt_buttons),\n'
+	 '\tGROUP(TRN(SET_ROW_BT_SETTINGS, "Accessory settings"), s_bt_settings),\n'
+	 '\tGROUP(TRN(SET_ROW_BT_TESTING, "Testing"), s_bt_testing),\n#endif\n'
+	 '\tGROUP(TRN(TOOLS_ROW_ZONE_SCAN_SPEED, "Zone scan speed"), s_zone_scan),\n'),
+	('static uint16_t settings_count(void) { return GROUPS - 1u; }',
+	 'static uint16_t settings_count(void) { return GROUPS - 1u - BT_SUBS; }'),
+	('s->id == SA_BT_BATT || s->id == SA_BT_DEVICES || s->id == SA_BT_AUDIO)))\n\t\treturn board.bt_module == NULL;',
+	 's->id == SA_BT_BATT || s->id == SA_BT_DEVICES || s->id == SA_BT_AUDIO || s->id == SA_BT_BUTTONS ||\n\t\t\t\t      s->id == SA_BT_SETTINGS || s->id == SA_BT_TESTING)))\n\t\treturn board.bt_module == NULL;'),
+	('\t\tcase SA_BT_AUDIO: ui_push(SCR_BT_AUDIO, 0); break;\n',
+	 '\t\tcase SA_BT_AUDIO: ui_push(SCR_BT_AUDIO, 0); break;\n'
+	 '\t\tcase SA_BT_BUTTONS: ui_push(SCR_GROUP, GROUPS - 1u - BT_SUBS); break;\n'
+	 '\t\tcase SA_BT_SETTINGS: ui_push(SCR_GROUP, GROUPS - BT_SUBS); break;\n'
+	 '\t\tcase SA_BT_TESTING: ui_push(SCR_GROUP, GROUPS - BT_SUBS + 1u); break;\n'),
 ])
 
 print('bluetooth audio test applied')
