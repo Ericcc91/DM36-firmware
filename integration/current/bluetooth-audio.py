@@ -728,4 +728,28 @@ edit('core/ui/ui_menus.c', [
 	('s->id == UI_SET_BT_PTT || (s->id >= UI_SET_BT_KEY_FIRST', 's->id == UI_SET_BT_PTT || s->id == UI_SET_BT_MICDELAY || (s->id >= UI_SET_BT_KEY_FIRST'),
 ])
 
+# ---- The mic speaker is silent unless a tone or a call plays ----
+# The volume's bit 7 says "quiet": the policy then turns the module's speaker off (AT+SPKEN=0), which removes its hiss; it
+# turns it on again (AT+SPKEN=1) for a call or the talk permit tone. The UI keeps it on for 2 s after the radio's last sound,
+# so the call end tone is heard, and quiet while the speaker mic feeds the transmitter.
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static volatile uint8_t pol_mode, pol_vol, pol_rx;\nstatic uint8_t pol_step, pol_vol_done = 0xff;',
+	 'static volatile uint8_t pol_mode, pol_vol, pol_rx;\nstatic uint8_t pol_step, pol_vol_done = 0xff, pol_spk = 0xff;'),
+	('\tpol_vol = volume > 31 ? 31 : volume;',
+	 '\tpol_vol = (uint8_t)((volume & 128u) | (volume & 31u));\t// bit 7: the speaker stays off'),
+	('\t\tpol_vol_done = 0xff;\n\t\treturn;',
+	 '\t\tpol_vol_done = 0xff;\n\t\tpol_spk = 0xff;\n\t\treturn;'),
+	('\t} else if (pol_step == 2) {\n\t\tc = "AT+SPKEN=1";\n\t} else if (pol_vol_done != vol) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+SPKGAIN=%u", (unsigned)vol);',
+	 '\t} else if (pol_spk != ((vol & 128u) ? 0u : 1u)) {\n\t\tc = (vol & 128u) ? "AT+SPKEN=0" : "AT+SPKEN=1";\n\t} else if (pol_vol_done != (vol & 31u)) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+SPKGAIN=%u", (unsigned)(vol & 31u));'),
+	('\t} else if (strncmp(c, "AT+SPKGAIN=", 11) == 0) {\n\t\tpol_vol_done = vol;\n\t} else if (pol_step < 3) {',
+	 '\t} else if (strncmp(c, "AT+SPKGAIN=", 11) == 0) {\n\t\tpol_vol_done = vol & 31u;\n\t} else if (strncmp(c, "AT+SPKEN=", 9) == 0) {\n\t\tpol_spk = c[9] == \'1\' ? 1u : 0u;\n\t} else if (pol_step < 2) {'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('src ? 0 : (cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving || keyed);',
+	 '(uint8_t)(((cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u) | (quiet ? 128u : 0u)), receiving || keyed);'),
+	('\tif (src != bt_mic) {\n\t\tbt_mic = src;\n\t\tradio_bt_mic_select(src);\n\t}\n',
+	 '\tif (src != bt_mic) {\n\t\tbt_mic = src;\n\t\tradio_bt_mic_select(src);\n\t}\n'
+	 '\tbool quiet = src;\t// silent only while the speaker mic feeds the transmitter: tones and calls at other times are heard\n'),
+])
+
 print('bluetooth audio test applied')
