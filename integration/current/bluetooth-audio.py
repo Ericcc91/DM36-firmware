@@ -883,4 +883,45 @@ edit('core/ui/ui_menus.c', [
 	 '\t\tcase SA_BT_TESTING: ui_push(SCR_GROUP, GROUPS - BT_SUBS + 1u); break;\n'),
 ])
 
+# ---- the radio's own sounds reach a speaker mic set to "on receive" ----
+edit('core/radio/beep.h', [
+	('bool beep_busy(void);\n',
+	 'bool beep_busy(void);\n// The pattern last asked for (a beep_t, or a voice); meaningful while beep_busy\nuint8_t beep_current(void);\n'),
+])
+edit('core/radio/beep.c', [
+	('bool beep_streaming(void)\n{',
+	 'uint8_t beep_current(void)\n{\n\treturn LOAD(req_pattern);\n}\n\nbool beep_streaming(void)\n{'),
+])
+edit('core/ui/ui_svc.h', [
+	('bool ui_svc_emergency_hot_mic(void);\t// the emergency call is keyed by itself',
+	 'bool ui_svc_emergency_hot_mic(void);\t// the emergency call is keyed by itself\n'
+	 'uint32_t ui_svc_bluetooth_wake(void);\t// ms to wait before a sound of the radio: a speaker mic on "on receive" opens its audio link first (0: none)\n'
+	 'void ui_svc_voice_flush(void);\t// a spoken name that waited for the link is started once its time has come'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK void radio_speaker_mute(bool on) { (void)on; }',
+	 'WEAK void radio_speaker_mute(bool on) { (void)on; }\nWEAK uint32_t ui_svc_bluetooth_wake(void) { return 0; }\nWEAK void ui_svc_voice_flush(void) { }'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('#include "radio/ref_trim.h"\n',
+	 '#include "radio/ref_trim.h"\n#include "radio/beep.h"\n'),
+	('static volatile uint8_t sos_ev;\n',
+	 'static volatile uint8_t sos_ev;\n'
+	 'static uint32_t wake_until, sound_until;\n\n'
+	 '// A tone or a spoken name of the radio itself (not a call, not a key beep) is on or about to be\n'
+	 'static bool own_sound(void)\n{\n'
+	 '#if CONFIG_BEEP\n\treturn beep_busy() && beep_current() != BEEP_KEY;\n#else\n\treturn false;\n#endif\n}\n\n'
+	 'uint32_t ui_svc_bluetooth_wake(void)\n{\n'
+	 '\tif ((settings_bt_audio() & 3u) != 1u || !atmodule_stream_peer_present() || atmodule_stream_audio_open()) {\n\t\treturn 0;\n\t}\n'
+	 '\twake_until = hal_millis() + 700u;\t// the link opens now; the sound follows 300 ms later\n\treturn 300u;\n}\n'),
+	('\tbool quiet = src;',
+	 '\tui_svc_voice_flush();\n'
+	 '\tif (own_sound() || (int32_t)(now - wake_until) < 0) {\t// the radio\'s tones and voice reach the mic on "on receive" too\n'
+	 '\t\tsound_until = now + 300u;\n\t}\n'
+	 '\tbool snd = (int32_t)(now - sound_until) < 0;\n'
+	 '\tbool quiet = src;'),
+	('| (quiet ? 128u : 0u)), receiving || pressed || sos || ui_svc_emergency_active());',
+	 '| (quiet ? 128u : 0u)), receiving || pressed || sos || ui_svc_emergency_active() || snd);'),
+])
+
 print('bluetooth audio test applied')

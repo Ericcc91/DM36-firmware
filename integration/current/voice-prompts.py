@@ -177,9 +177,11 @@ edit('core/ui/ui_svc_stub.c', [
 	 'WEAK void ui_svc_beep(uint8_t beep) { (void)beep; }\nWEAK void ui_svc_voice_say(const char *channel, uint16_t zone) { (void)channel; (void)zone; }'),
 ])
 edit('core/ui/ui_svc_radio.c', [
+	('#include "radio/beep.h"\n', '#include "radio/beep.h"\n#include "hal_time.h"\n'),
 	('#if CONFIG_VOICE_NEVER\n', '#if CONFIG_VOICE_NEVER\n') if False else
 	('#if CONFIG_BEEP\nvoid ui_svc_beep(uint8_t beep)',
 	 '#if CONFIG_BEEP && CONFIG_VOICE\n'
+	 'static uint32_t vo_packed, vo_due;\nstatic bool vo_wait;\n\n'
 	 'void ui_svc_voice_say(const char *channel, uint16_t zone)\n{\n'
 	 '\tuint8_t ids[4], n = 0, w[3];\n'
 	 '\tif (zone != 0) {\n\t\tn = beep_voice_zone(zone, ids);\n\t}\n'
@@ -188,7 +190,11 @@ edit('core/ui/ui_svc_radio.c', [
 	 '\tif (n == 0) {\n\t\treturn;\n\t}\n'
 	 '\tuint32_t packed = 0xFFFFFFFFu;\n'
 	 '\tfor (uint8_t k = 0; k < n; k++) {\n\t\tpacked = (packed & ~(0xFFu << (8u * k))) | ((uint32_t)ids[k] << (8u * k));\n\t}\n'
-	 '\tradio_req_voice(packed);\n}\n#endif\n\n'
+	 '\tuint32_t wait = ui_svc_bluetooth_wake();\n'
+	 '\tif (wait != 0) {\t// a speaker mic on "on receive": its audio link opens first, the name follows\n'
+	 '\t\tvo_packed = packed;\n\t\tvo_due = hal_millis() + wait;\n\t\tvo_wait = true;\n\t\treturn;\n\t}\n'
+	 '\tvo_wait = false;\n\tradio_req_voice(packed);\n}\n\n'
+	 'void ui_svc_voice_flush(void)\n{\n\tif (vo_wait && (int32_t)(hal_millis() - vo_due) >= 0) {\n\t\tvo_wait = false;\n\t\tradio_req_voice(vo_packed);\n\t}\n}\n#endif\n\n'
 	 '#if CONFIG_BEEP\nvoid ui_svc_beep(uint8_t beep)'),
 ])
 edit('core/ui/ui_app.c', [
