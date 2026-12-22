@@ -1,5 +1,5 @@
 diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
-index f5a187a..cef4d8e 100644
+index f5a187a..676302a 100644
 --- a/tests/host/atmoduleTest.c
 +++ b/tests/host/atmoduleTest.c
 @@ -221,6 +221,24 @@ static void buttons(void)
@@ -61,10 +61,33 @@ index f5a187a..cef4d8e 100644
  }
  static void partitions(void)
  {
-@@ -366,6 +411,19 @@ static void adapter(void)
+@@ -366,6 +411,42 @@ static void adapter(void)
  	assert(atmodule_stream.write(&b,1)==1);
  	memcpy(input,"+DISC\r\n",7); in_len=7; in_at=0;
  	atmodule_stream.wait_rx(0); assert(!atmodule_stream.connected() && ends==2);
++	// the mic audio the settings ask for: set up once per connection, the audio link open only while receiving
++	{
++		#define POLL(ms, mode, vol, rx) do { atmodule_stream_policy(mode, vol, rx); now += (ms); atmodule_stream.wait_rx(0); } while (0)
++		#define SAW(txt) (out_len && memmem(output, out_len, txt, strlen(txt)) != NULL)
++		memcpy(input, "+CONN:AABBCCDDEEFF,SPP\r\n", 24); in_len = 24; in_at = 0; atmodule_stream.wait_rx(0);
++		out_len = 0;
++		POLL(300, 1, 20, false); assert(SAW("AT+MICGAIN=15")); out_len = 0; cases++;
++		POLL(300, 1, 20, false); assert(SAW("AT+MICEN=1")); out_len = 0; cases++;
++		POLL(300, 1, 20, false); assert(SAW("AT+SPKEN=1")); out_len = 0; cases++;
++		POLL(300, 1, 20, false); assert(SAW("AT+SPKGAIN=20")); out_len = 0; cases++;
++		POLL(300, 1, 20, false); assert(out_len == 0); cases++;	// receive mode: no audio link until a call
++		POLL(300, 1, 20, true); assert(SAW("AT+AUDIO=1")); out_len = 0; cases++;
++		POLL(300, 1, 20, true); assert(out_len == 0); cases++;
++		POLL(300, 1, 20, false); assert(out_len == 0); cases++;	// the tail: still open
++		POLL(1600, 1, 20, false); assert(SAW("AT+AUDIO=0")); out_len = 0; cases++;
++		POLL(300, 1, 7, false); assert(SAW("AT+SPKGAIN=7")); out_len = 0; cases++;	// a volume change
++		POLL(300, 2, 7, false); assert(SAW("AT+AUDIO=1")); out_len = 0; cases++;	// always on
++		POLL(300, 0, 7, false); assert(SAW("AT+AUDIO=0")); out_len = 0; cases++;	// off again
++		memcpy(input, "+DISC:AABBCCDDEEFF,SPP\r\n", 24); in_len = 24; in_at = 0; atmodule_stream.wait_rx(0);
++		POLL(300, 1, 7, false); assert(out_len == 0); cases++;	// nothing is sent with no device connected
++		#undef POLL
++		#undef SAW
++	}
 +	// a module that stays silent after an audio command faults, and its session is restarted: twice, then it stays down
 +	assert(atmodule_stream_audio(0)); now += 300; atmodule_stream.wait_rx(0);
 +	for (int round = 0; round < 3; round++) {
@@ -102,10 +125,10 @@ index e047d00..46ca4ec 100644
  {
  	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 25246dd..9cbed53 100644
+index 25246dd..24ceaac 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -1127,6 +1127,15 @@ static const flow_t flows[] = {
+@@ -1127,6 +1127,17 @@ static const flow_t flows[] = {
  	{ "S mic button B3 press", "ok 7 up up ok ok down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:5 wait:200", "locked=1", 0, false },
  	{ "S mic button emergency button hold", "ok 7 up up ok ok down down down down down down down down down down down down down ok ok ok ok ok ok", "bt-btn:8 wait:200", "locked=1", 0, false },
  	{ "S mic button an unknown code does nothing", "ok 7 up up ok ok down down down down down down ok ok ok ok ok ok", "bt-btn:9 bt-btn:0 wait:200", "locked=0", 0, false },
@@ -117,6 +140,8 @@ index 25246dd..9cbed53 100644
 +	{ "S Bluetooth audio test connect last", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down", "ok wait:200", "btact=audio:9", 1, false },
 +	{ "S Bluetooth audio test speaker off", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down down down", "ok wait:200", "btact=audio:11", 1, false },
 +	{ "S Bluetooth audio test speaker gain 31", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down ok down down down down down down down down down down down down down down down", "ok wait:200", "btact=audio:15", 1, false },
++	{ "S Bluetooth mic audio row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down", "ok", "focus=Mic_audio", 1, false },
++	{ "S Bluetooth mic volume row", "ok 7 up up ok ok bt-state:3 down down down down down down down down down down down down down down down down", "ok", "focus=Mic_volume", 1, false },
 +	{ "S Bluetooth audio test needs the module ready", "ok 7 up up ok ok bt-state:1 down down down down down down down down down down down down down down ok", "ok wait:200", "toast=Bluetooth_not_ready", 1, false },
  	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
  	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },

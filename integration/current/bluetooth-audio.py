@@ -295,4 +295,133 @@ edit('core/ui/ui_menus.c', [
 	 '\t{ TRN(BT_AUDIO_AUDIO_OFF, "Audio off"), "AUDIO=0" }, { TRN(BT_AUDIO_SPKG_5, "Speaker gain 5"), "SPKGAIN=5" },\n'
 	 '\t{ TRN(BT_AUDIO_SPKG_15, "Speaker gain 15"), "SPKGAIN=15" }, { TRN(BT_AUDIO_SPKG_31, "Speaker gain 31"), "SPKGAIN=31" },\n};'),
 ])
+# ================= Automatic mic audio: Settings > Bluetooth > Mic audio and Mic volume, a volume button for B1-B3 =================
+# Settings: the two reserved bytes after the W2 style fields (an older record reads 0: audio Off, volume 25, no extended keys)
+edit('core/settings/settings.h', [
+	('\tuint8_t w2_reserved[2];\n',
+	 '\tuint8_t bt_audio;\t// Settings > Bluetooth: bits 0-1 mic audio (0 Off, 1 On receive, 2 Always on), bits 2-6 mic volume 0..31, bit 7 volume set (clear: 25)\n'
+	 '\tuint8_t bt_keyx;\t// bit n: speaker-mic slot n runs a function past the 4-bit table (nibble 1 volume up, 2 volume down)\n'),
+	('settings_t *settings_begin(void);\n',
+	 'settings_t *settings_begin(void);\n'
+	 'uint8_t settings_bt_audio(void);\t// the Bluetooth mic audio byte without copying the settings\n'
+	 'void settings_set_bt_audio(uint8_t v, uint32_t now_ms);\n'),
+])
+edit('core/settings/settings.c', [
+	('settings_t *settings_begin(void)\n{',
+	 'uint8_t settings_bt_audio(void)\n{\n\tstorage_quick_lock();\n\tensure();\n\tuint8_t v = live.bt_audio;\n\tstorage_quick_unlock();\n\treturn v;\n}\n\n'
+	 'void settings_set_bt_audio(uint8_t v, uint32_t now_ms)\n{\n\tsettings_t *st = settings_begin();\n\tst->bt_audio = v;\n\tsettings_end(now_ms);\n}\n\n'
+	 'settings_t *settings_begin(void)\n{'),
+])
+# Driver: the host task keeps the mic's audio the way the settings say
+edit('drivers/bt/atmodule/atmodule.h', [
+	('bool atmodule_stream_audio(uint8_t seq);\n',
+	 'bool atmodule_stream_audio(uint8_t seq);\n'
+	 'void atmodule_stream_policy(uint8_t mode, uint8_t volume, bool receiving);\t// from the UI: mic audio 0 off, 1 on receive, 2 always; volume 0..31\n'),
+])
+edit('drivers/bt/atmodule/atmodule_stream.c', [
+	('static uint8_t recover;\t// restarts left after a fault that follows an audio command\n',
+	 'static uint8_t recover;\t// restarts left after a fault that follows an audio command\n'
+	 '// The mic audio the settings ask for: set up when a device connects, the audio link open only while receiving\n'
+	 'static volatile uint8_t pol_mode, pol_vol, pol_rx;\n'
+	 'static uint8_t pol_step, pol_vol_done = 0xff;\n'
+	 'static bool pol_on;\n'
+	 'static uint32_t pol_rx_ms;\n'
+	 '#define POL_TAIL_MS 1500u\n'),
+	('static bool send_stop(void)\n',
+	 'void atmodule_stream_policy(uint8_t mode, uint8_t volume, bool receiving)\n{\n'
+	 '\tpol_vol = volume > 31 ? 31 : volume;\n\tpol_rx = receiving;\n\tpol_mode = mode;\n}\n\n'
+	 '// One command per pass at most, 250 ms apart: gains, mic and speaker on once per connection, the volume when it changed,\n'
+	 '// then the audio link as the receive state says\n'
+	 'static void policy_step(uint32_t now)\n{\n'
+	 '\tif (state.peer[0] == 0) {\n\t\tpol_step = 0;\n\t\tpol_on = false;\n\t\tpol_vol_done = 0xff;\n\t\treturn;\n\t}\n'
+	 '\tif ((int32_t)(now - audio_next) < 0) {\n\t\treturn;\n\t}\n'
+	 '\tuint8_t mode = pol_mode, vol = pol_vol;\n'
+	 '\tif (pol_rx) {\n\t\tpol_rx_ms = now;\n\t}\n'
+	 '\tchar cmd[16];\n\tconst char *c = NULL;\n'
+	 '\tif (mode == 0 || mode > 2) {\n\t\tif (pol_on) {\n\t\t\tc = "AT+AUDIO=0";\n\t\t}\n\t} else if (pol_step == 0) {\n\t\tc = "AT+MICGAIN=15";\n'
+	 '\t} else if (pol_step == 1) {\n\t\tc = "AT+MICEN=1";\n\t} else if (pol_step == 2) {\n\t\tc = "AT+SPKEN=1";\n'
+	 '\t} else if (pol_vol_done != vol) {\n\t\tsnprintf(cmd, sizeof cmd, "AT+SPKGAIN=%u", (unsigned)vol);\n\t\tc = cmd;\n'
+	 '\t} else {\n\t\tbool want = mode == 2 || pol_rx || (int32_t)(now - pol_rx_ms) < (int32_t)POL_TAIL_MS;\n'
+	 '\t\tif (want != pol_on) {\n\t\t\tc = want ? "AT+AUDIO=1" : "AT+AUDIO=0";\n\t\t}\n\t}\n'
+	 '\tif (c == NULL || !atmodule_control(&state, c)) {\n\t\treturn;\n\t}\n'
+	 '\taudio_next = now + 250u;\n'
+	 '\tif (strcmp(c, "AT+AUDIO=1") == 0) {\n\t\tpol_on = true;\n\t} else if (strcmp(c, "AT+AUDIO=0") == 0) {\n\t\tpol_on = false;\n'
+	 '\t} else if (strncmp(c, "AT+SPKGAIN=", 11) == 0) {\n\t\tpol_vol_done = vol;\n\t} else if (pol_step < 3) {\n\t\tpol_step++;\n\t}\n}\n\n'
+	 'static bool send_stop(void)\n'),
+	('\tchar cmd[24];\n\tswitch (op) {',
+	 '\tif (op == ATMODULE_OP_NONE && scanning == 0) {\n\t\tpolicy_step(now);\n\t\treturn;\n\t}\n\tchar cmd[24];\n\tswitch (op) {'),
+])
+# UI service: the settings, the poll from the UI task, the volume button
+edit('core/ui/ui_svc.h', [
+	('\tUI_SET_BT_KEY_LAST = UI_SET_BT_KEY_FIRST + 7,\n',
+	 '\tUI_SET_BT_KEY_LAST = UI_SET_BT_KEY_FIRST + 7,\n\tUI_SET_BT_AUDIO,\t// mic audio: 0 Off, 1 On receive, 2 Always on\n\tUI_SET_BT_VOLUME,\t// mic speaker volume 0..31 (the module'"'"'s SPKGAIN)\n'),
+	('int ui_svc_bluetooth_audio(uint8_t seq);\n',
+	 'int ui_svc_bluetooth_audio(uint8_t seq);\n'
+	 '#define UI_BTFN_VOL_UP\t200\t// a speaker-mic button function past the keyassign table: the mic volume up or down\n'
+	 '#define UI_BTFN_VOL_DOWN\t201\n'
+	 'void ui_svc_bluetooth_audio_poll(bool receiving);\t// from the UI task each pass: keeps the mic audio as the settings say\n'),
+])
+edit('core/ui/ui_svc_stub.c', [
+	('WEAK int ui_svc_bluetooth_audio(uint8_t seq) { (void)seq; return -1; }',
+	 'WEAK int ui_svc_bluetooth_audio(uint8_t seq) { (void)seq; return -1; }\nWEAK void ui_svc_bluetooth_audio_poll(bool receiving) { (void)receiving; }'),
+])
+edit('core/ui/ui_svc_storage.c', [
+	('\t\tuint8_t n = (uint8_t)(id - UI_SET_BT_KEY_FIRST);\n\t\tsettings_read(&st);\n\t\treturn keyassign_bt_fn((st.bt_keys[n / 2u] >> (4u * (n & 1u))) & 15u);\n\t}\n',
+	 '\t\tuint8_t n = (uint8_t)(id - UI_SET_BT_KEY_FIRST);\n\t\tsettings_read(&st);\n'
+	 '\t\tuint8_t nib = (st.bt_keys[n / 2u] >> (4u * (n & 1u))) & 15u;\n'
+	 '\t\tif ((st.bt_keyx >> n) & 1u) {\n\t\t\treturn nib == 1 ? UI_BTFN_VOL_UP : nib == 2 ? UI_BTFN_VOL_DOWN : (int32_t)KEYFN_DEFAULT;\n\t\t}\n'
+	 '\t\treturn keyassign_bt_fn(nib);\n\t}\n'
+	 '\tcase UI_SET_BT_AUDIO: {\n\t\tuint8_t m = settings_bt_audio() & 3u;\n\t\treturn m <= 2 ? m : 0;\n\t}\n'
+	 '\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\treturn (v & 128u) ? (v >> 2) & 31u : 25;\n\t}\n'),
+	('\t\tuint8_t n = (uint8_t)(id - UI_SET_BT_KEY_FIRST), idx = value > 0 && value < KEYFN_COUNT ?\n\t\t\tkeyassign_bt_index((uint8_t)value) : 0, sh = (uint8_t)(4u * (n & 1u));\n'
+	 '\t\tif (value != 0 && idx == 0) {\n\t\t\treturn false;\t// a function a mic button can\'t run\n\t\t}\n'
+	 '\t\tst = settings_begin();\n'
+	 '\t\tst->bt_keys[n / 2u] = (uint8_t)((st->bt_keys[n / 2u] & ~(15u << sh)) | (idx << sh));\n'
+	 '\t\tsettings_end(hal_millis());\n\t\treturn true;\n\t}\n',
+	 '\t\tuint8_t n = (uint8_t)(id - UI_SET_BT_KEY_FIRST), sh = (uint8_t)(4u * (n & 1u)), ext = 0, idx;\n'
+	 '\t\tif (value == UI_BTFN_VOL_UP || value == UI_BTFN_VOL_DOWN) {\n\t\t\text = 1;\n\t\t\tidx = value == UI_BTFN_VOL_UP ? 1 : 2;\n'
+	 '\t\t} else {\n\t\t\tidx = value > 0 && value < KEYFN_COUNT ? keyassign_bt_index((uint8_t)value) : 0;\n\t\t}\n'
+	 '\t\tif (value != 0 && idx == 0) {\n\t\t\treturn false;\t// a function a mic button can\'t run\n\t\t}\n'
+	 '\t\tst = settings_begin();\n'
+	 '\t\tst->bt_keys[n / 2u] = (uint8_t)((st->bt_keys[n / 2u] & ~(15u << sh)) | (idx << sh));\n'
+	 '\t\tst->bt_keyx = (uint8_t)((st->bt_keyx & ~(1u << n)) | ((unsigned)ext << n));\n'
+	 '\t\tsettings_end(hal_millis());\n\t\treturn true;\n\t}\n'
+	 '\tcase UI_SET_BT_AUDIO: {\n\t\tuint8_t v = settings_bt_audio();\n'
+	 '\t\tsettings_set_bt_audio((uint8_t)((v & ~3u) | (value >= 0 && value <= 2 ? (unsigned)value : 0u)), hal_millis());\n\t\treturn true;\n\t}\n'
+	 '\tcase UI_SET_BT_VOLUME: {\n\t\tuint8_t v = settings_bt_audio();\n\t\tunsigned vol = value < 0 ? 0u : value > 31 ? 31u : (unsigned)value;\n'
+	 '\t\tsettings_set_bt_audio((uint8_t)((v & 3u) | (vol << 2) | 128u), hal_millis());\n\t\treturn true;\n\t}\n'),
+	('uint8_t ui_svc_bluetooth_key(void)\n{',
+	 '// A mic button that steps the mic volume (2 of 31 a press): no settings_t copy, this runs under the UI task\'s deepest chain\n'
+	 'static void bt_volume_step(int d)\n{\n\tuint8_t v = settings_bt_audio();\n\tint vol = (v & 128u) ? (v >> 2) & 31 : 25;\n'
+	 '\tvol = vol + d < 0 ? 0 : vol + d > 31 ? 31 : vol + d;\n'
+	 '\tsettings_set_bt_audio((uint8_t)((v & 3u) | ((unsigned)vol << 2) | 128u), hal_millis());\n}\n\n'
+	 'void ui_svc_bluetooth_audio_poll(bool receiving)\n{\n'
+	 '\tstatic uint32_t next;\n\tstatic uint8_t cfg;\n\tuint32_t now = hal_millis();\n'
+	 '\tif ((int32_t)(now - next) >= 0) {\n\t\tnext = now + 250u;\n\t\tcfg = settings_bt_audio();\n\t}\n'
+	 '\tatmodule_stream_policy((uint8_t)(cfg & 3u), (cfg & 128u) ? (uint8_t)((cfg >> 2) & 31u) : 25u, receiving);\n}\n\n'
+	 'uint8_t ui_svc_bluetooth_key(void)\n{'),
+	('\treturn keyassign_action((uint8_t)ui_svc_setting_get((uint8_t)(UI_SET_BT_KEY_FIRST + code - 1u)));\n',
+	 '\tint32_t fn = ui_svc_setting_get((uint8_t)(UI_SET_BT_KEY_FIRST + code - 1u));\n'
+	 '\tif (fn == UI_BTFN_VOL_UP || fn == UI_BTFN_VOL_DOWN) {\n\t\tbt_volume_step(fn == UI_BTFN_VOL_UP ? 2 : -2);\n\t\treturn ACT_NONE;\n\t}\n'
+	 '\treturn keyassign_action((uint8_t)fn);\n'),
+])
+edit('core/ui/ui.c', [
+	('\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n',
+	 '#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK\n\t\tui_svc_bluetooth_audio_poll(ui_svc_view.state == RS_RX);\n#endif\n\t\tnow = hal_millis();\n\t\ts = radio_view_serial();\n'),
+])
+edit('core/ui/ui_menus.c', [
+	('KEYFN_MONITOR_TOGGLE, KEYFN_SCAN_SKIP };', 'KEYFN_MONITOR_TOGGLE, KEYFN_SCAN_SKIP, UI_BTFN_VOL_UP, UI_BTFN_VOL_DOWN };'),
+	('TRN(KEYFN_VALUE_SCAN_SKIP, "Scan skip") };\n// Settings > Bluetooth.',
+	 'TRN(KEYFN_VALUE_SCAN_SKIP, "Scan skip"),\n\tTRN(BT_FN_VOL_UP, "Mic volume up"), TRN(BT_FN_VOL_DOWN, "Mic volume down") };\n'
+	 'static const int16_t v_btaudio[] = { 0, 1, 2 };\n'
+	 'static const tr_id_t n_btaudio[] = { TRN(BT_AUDIO_MODE_OFF, "Off"), TRN(BT_AUDIO_MODE_RX, "On receive"), TRN(BT_AUDIO_MODE_ALWAYS, "Always on") };\n'
+	 '// Settings > Bluetooth.'),
+	('\tACTION(TRN(SET_ROW_BT_AUDIO_TEST, "Audio test"), "speaker mic headset sound microphone", SA_BT_AUDIO),\n};',
+	 '\tACTION(TRN(SET_ROW_BT_AUDIO_TEST, "Audio test"), "speaker mic headset sound microphone", SA_BT_AUDIO),\n'
+	 '\tLIST(TRN(SET_ROW_BT_MIC_AUDIO, "Mic audio"), "speaker mic headset sound receive hiss", UI_SET_BT_AUDIO, v_btaudio, n_btaudio),\n'
+	 '\tNUMBER(TRN(SET_ROW_BT_MIC_VOLUME, "Mic volume"), "speaker mic headset loudness gain", UI_SET_BT_VOLUME, 0, 31, 1, NULL),\n};'),
+	('(s->id == UI_SET_HOST_PORT || (s->id >= UI_SET_BT_KEY_FIRST && s->id <= UI_SET_BT_KEY_LAST))) ||',
+	 '(s->id == UI_SET_HOST_PORT || s->id == UI_SET_BT_AUDIO || (s->id >= UI_SET_BT_KEY_FIRST && s->id <= UI_SET_BT_KEY_LAST))) ||\n'
+	 '\t    (s->type == ST_NUMBER && s->id == UI_SET_BT_VOLUME) ||'),
+])
 print('bluetooth audio test applied')
