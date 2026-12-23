@@ -1,0 +1,188 @@
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+index 9d7aa05..febfcd2 100644
+--- a/tests/host/atmoduleTest.c
++++ b/tests/host/atmoduleTest.c
+@@ -120,6 +120,47 @@ static void lifecycle(void)
+ 	atmodule_disable(&s, now); profile.tx_limit = 509; assert(!atmodule_enable(&s, now));
+ 	profile.tx_limit = 0; assert(!atmodule_enable(&s, now)); cases++;
+ }
++static void devices(void)
++{
++	// a scan result with the address first, then with the name first; an upper-case address, a repeat and the all-zero placeholder
++	setup();
++	feed("+SCAN:aabbccddeeff,SpkMic\r\n+SCAN:SpeakerX,112233445566\r\n+SCAN:AA:BB:CC:DD:EE:FF\r\n+SCAN:000000000000\r\n+SCAN:778899AABBCC\r\n");
++	assert(s.device_count == 3 && s.state == ATMODULE_IDLE); cases++;
++	assert(strcmp(s.devices[0].mac, "AABBCCDDEEFF") == 0 && strcmp(s.devices[0].name, "SpkMic") == 0); cases++;
++	assert(strcmp(s.devices[1].mac, "112233445566") == 0 && strcmp(s.devices[1].name, "SpeakerX") == 0); cases++;
++	assert(strcmp(s.devices[2].mac, "778899AABBCC") == 0 && s.devices[2].name[0] == 0); cases++;
++	// a line that is no address is no device, but it is on the log, and the session goes on
++	feed("+SCAN:hello world\r\n+SCAN:\r\n+LESCAN:010203040506,Led\r\n");
++	assert(s.device_count == 4 && strcmp(s.devices[3].name, "Led") == 0 && s.state == ATMODULE_IDLE); cases++;
++	assert(s.raw_count == 3 && strcmp(s.raw[(s.raw_at + 2) % 3], "+LESCAN:010203040506,Led") == 0); cases++;
++	// a long name is cut, a name with a control byte is made printable, and the list stops at ATMODULE_DEVICES
++	feed("+SCAN:0A0B0C0D0E0F,ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
++	assert(strlen(s.devices[4].name) == 15); cases++;
++	feed("+SCAN:0A0B0C0D0E10,x\x01y\r\n+SCAN:0A0B0C0D0E11\r\n");
++	assert(s.device_count == ATMODULE_DEVICES && strcmp(s.devices[5].name, "x?y") == 0); cases++;
++	// accessory events are not on the log
++	feed("+PTTKEY:3\r\n"); assert(s.raw_count == 3); cases++;
++	// +CONN names the peer, +DISC clears it, and the list stays through a disconnect
++	feed("+CONN:AABBCCDDEEFF,AGHF\r\n"); assert(strcmp(s.peer, "AABBCCDDEEFF,AGHF") == 0 && s.state == ATMODULE_IDLE); cases++;
++	feed("+DISC\r\n"); assert(s.peer[0] == 0 && s.device_count == ATMODULE_DEVICES); cases++;
++	// a control command: only when idle, one at a time, written whole with a CR LF, and never while a DATA command is out
++	setup();
++	assert(atmodule_control(&s, "AT+SCAN=1") && !atmodule_control(&s, "AT+SCAN=2")); cases++;
++	tick(0); assert(out_len == 11 && memcmp(output, "AT+SCAN=1\r\n", 11) == 0 && s.ctl_len == 0 && !s.pending); cases++;
++	out_len = 0; assert(atmodule_control(&s, "AT+SCAN=2")); tick(0); assert(out_len == 11); cases++;
++	assert(!atmodule_control(&s, "")); cases++;
++	char big[64]; memset(big, 'A', sizeof big - 1); big[sizeof big - 1] = 0; assert(!atmodule_control(&s, big)); cases++;
++	// a partial write is finished on the next pass
++	out_len = 0; write_limit = 4; assert(atmodule_control(&s, "AT+SCAN=1")); tick(0);
++	assert(out_len == 4 && s.ctl_len != 0); write_limit = sizeof(output); tick(0);
++	assert(out_len == 11 && memcmp(output, "AT+SCAN=1\r\n", 11) == 0 && s.ctl_len == 0); cases++;
++	// not while the module is not idle, and a flushed UART drops a command that was half written
++	init(); assert(!atmodule_control(&s, "AT+SCAN=1")); cases++;
++	identify(); write_limit = 4; assert(atmodule_control(&s, "AT+SCAN=1")); tick(0); assert(s.ctl_len != 0);
++	feed("+READY\r\n"); assert(s.ctl_len == 0); write_limit = sizeof(output); cases++;
++	// a new module session starts with an empty list and no peer
++	atmodule_disable(&s, now); assert(atmodule_enable(&s, now)); assert(s.device_count == 0 && s.raw_count == 0 && s.peer[0] == 0); cases++;
++}
+ static void partitions(void)
+ {
+ 	uint8_t payload[999], frame[1024], got[1200];
+@@ -279,7 +320,8 @@ static void identity_at_retry(void)
+ 
+ int main(void)
+ {
+-	lifecycle(); partitions(); invalid(); transmit(); properties(); adapter(); drains_when_idle(); identity_at_retry();
++	lifecycle();
++	devices(); partitions(); invalid(); transmit(); properties(); adapter(); drains_when_idle(); identity_at_retry();
+ 	printf("atmodule: %u cases passed (no RF callback linked)\n",cases);
+ 	return 0;
+ }
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 8328087..f3f4d09 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -787,6 +787,27 @@ static ui_bluetooth_state_t sim_bt_state;
+ ui_bluetooth_state_t ui_svc_bluetooth_state(void) { return sim_bt_state; }
+ static ui_bt_accessory_t sim_bt_acc = { -1, -1, 0 };
+ void ui_svc_bluetooth_accessory(ui_bt_accessory_t *a) { *a = sim_bt_acc; }
++static ui_bt_devices_t sim_btd;
++static char sim_bt_last[40];	// the last action the screen asked for ("scan", "scan-le", "connect:<mac>", "disconnect")
++void ui_svc_bluetooth_devices(ui_bt_devices_t *d) { *d = sim_btd; }
++int ui_svc_bluetooth_action(ui_bt_action_t a, const char *mac)
++{
++	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
++		return -1;
++	if (sim_bt_state != UI_BT_READY)
++		return -2;
++	if (a == UI_BTA_SCAN || a == UI_BTA_SCAN_LE) {
++		snprintf(sim_bt_last, sizeof sim_bt_last, a == UI_BTA_SCAN ? "scan" : "scan-le");
++		sim_btd.scanning = a == UI_BTA_SCAN ? 1 : 2;
++		sim_btd.count = 0;
++	} else if (a == UI_BTA_CONNECT) {
++		snprintf(sim_bt_last, sizeof sim_bt_last, "connect:%s", mac);
++		sim_btd.scanning = 0;
++	} else {
++		snprintf(sim_bt_last, sizeof sim_bt_last, "disconnect");
++	}
++	return 0;
++}
+ #endif
+ 
+ int32_t ui_svc_setting_get(uint8_t id)
+@@ -3194,6 +3215,8 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_IP_GATEWAY, 0);
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+ 	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++	memset(&sim_btd, 0, sizeof sim_btd);
++	sim_bt_last[0] = 0;
+ #endif
+ 	ui_svc_setting_set(UI_SET_HOST_PORT, 0);
+ 	ui_svc_setting_set(UI_SET_PTT_LOCKED, 1);
+@@ -3396,6 +3419,9 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "txpriv") == 0) snprintf(got, sizeof got, "%u", sim_rec.tx_private);
+ 	else if (strcmp(key, "talk") == 0) snprintf(got, sizeof got, "%u", (unsigned)view.dmr.target_id);
+ 	else if (strcmp(key, "hostport") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_HOST_PORT));
++#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	else if (strcmp(key, "btact") == 0) snprintf(got, sizeof got, "%s", sim_bt_last);
++#endif
+ 	else if (strcmp(key, "vol") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_VOLUME));
+ 	else if (strcmp(key, "locked") == 0) snprintf(got, sizeof got, "%u", s.locked);
+ 	else if (strcmp(key, "volhold") == 0) snprintf(got, sizeof got, "%u", vol_held);
+@@ -4298,6 +4324,27 @@ static bool run_token(char *t, char *err, size_t len)
+ 		return true;
+ 	}
+ #if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
++	if (strcmp(t, "bt-dev") == 0 && arg != NULL) {	// bt-dev:<12 hex>[,name], a +SCAN: line
++		if (sim_btd.count < UI_BT_DEVICES) {
++			const char *comma = strchr(arg, ',');
++			snprintf(sim_btd.mac[sim_btd.count], sizeof sim_btd.mac[0], "%.12s", arg);
++			snprintf(sim_btd.name[sim_btd.count], sizeof sim_btd.name[0], "%s", comma != NULL ? comma + 1 : "");
++			sim_btd.count++;
++		}
++		advance(20);
++		return true;
++	}
++	if (strcmp(t, "bt-log") == 0 && arg != NULL) {	// bt-log:text, a line the module sent
++		memmove(sim_btd.log[1], sim_btd.log[0], 2 * sizeof sim_btd.log[0]);
++		snprintf(sim_btd.log[0], sizeof sim_btd.log[0], "%s", arg);
++		advance(20);
++		return true;
++	}
++	if (strcmp(t, "bt-peer") == 0 && arg != NULL) {	// bt-peer:text, +CONN:text
++		snprintf(sim_btd.peer, sizeof sim_btd.peer, "%s", arg);
++		advance(20);
++		return true;
++	}
+ 	if (strcmp(t, "bt-key") == 0 && arg != NULL) {	// bt-key:N, an accessory +PTTKEY:N
+ 		sim_bt_acc.key = (int16_t)atoi(arg);
+ 		sim_bt_acc.events++;
+@@ -4322,6 +4369,8 @@ static bool run_token(char *t, char *err, size_t len)
+ 	if (strcmp(t, "reboot") == 0) {		// power off and on: the screens start over, the settings stay
+ 	#if CONFIG_BT_MODULE_TRANSPORT && CONFIG_HOSTLINK
+ 	sim_bt_acc = (ui_bt_accessory_t){ -1, -1, 0 };
++	memset(&sim_btd, 0, sizeof sim_btd);
++	sim_bt_last[0] = 0;
+ #endif
+ 	ui_svc_setting_set(UI_SET_HOST_PORT, 0);	// the transport choice lasts only this boot
+ 		to_selected();	// the saved position is the selected channel's (radio-features.md 2.1)
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 4011a7a..203a76c 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1111,11 +1111,28 @@ static const flow_t flows[] = {
+ 	  "focus=Bluetooth_status shows=Connected hostport=1", 0, false },
+ 	{ "S Bluetooth status fault", "ok 7 up up ok ok down", "bt-state:5 wait:1000",
+ 	  "focus=Bluetooth_status shows=Fault hostport=1", 0, false },
+-	{ "S accessory last button is empty at first", "ok 7 up up ok ok down down", "wait:1000", "focus=Last_button shows=- hostport=1", 0, false },
+-	{ "S accessory last button", "ok 7 up up ok ok down down", "bt-key:3 wait:1000", "focus=Last_button shows=3 hostport=1", 0, false },
+-	{ "S accessory button events counted", "ok 7 up up ok ok down down down", "bt-key:1 bt-key:0 wait:1000", "focus=Button_events shows=2 hostport=1", 0, false },
+-	{ "S accessory battery", "ok 7 up up ok ok down down down down", "bt-batt:80 wait:1000", "focus=Accessory_battery shows=80% hostport=1", 0, false },
+-	{ "S accessory rows need the module on", "", "ok 7 up up ok down down ok", "focus=Last_button toast=Host_port_must hostport=0", 8, false },
++	{ "S accessory last button is empty at first", "ok 7 up up ok ok down down down", "wait:1000", "focus=Last_button shows=- hostport=1", 0, false },
++	{ "S accessory last button", "ok 7 up up ok ok down down down", "bt-key:3 wait:1000", "focus=Last_button shows=3 hostport=1", 0, false },
++	{ "S accessory button events counted", "ok 7 up up ok ok down down down down", "bt-key:1 bt-key:0 wait:1000", "focus=Button_events shows=2 hostport=1", 0, false },
++	{ "S accessory battery", "ok 7 up up ok ok down down down down down", "bt-batt:80 wait:1000", "focus=Accessory_battery shows=80% hostport=1", 0, false },
++	{ "S accessory rows need the module on", "", "ok 7 up up ok down down down ok", "focus=Last_button toast=Host_port_must hostport=0", 9, false },
++	{ "S Bluetooth devices opens", "ok 7 up up ok ok bt-state:3 down down", "ok", "screen=bt-devices focus=Scan", 1, false },
++	{ "S Bluetooth devices scan", "ok 7 up up ok ok bt-state:3 down down ok", "ok wait:200", "btact=scan toast=Scanning", 1, false },
++	{ "S Bluetooth devices scan BLE", "ok 7 up up ok ok bt-state:3 down down ok down", "ok wait:200", "btact=scan-le toast=Scanning", 1, false },
++	{ "S Bluetooth devices lists what the scan found", "ok 7 up up ok ok bt-state:3 down down ok bt-dev:AABBCCDDEEFF,SpkMic bt-dev:112233445566 down down",
++	  "wait:200", "focus=SpkMic shows=EEFF", 0, false },
++	{ "S Bluetooth devices a device without a name shows its address", "ok 7 up up ok ok bt-state:3 down down ok bt-dev:AABBCCDDEEFF,SpkMic bt-dev:112233445566 down down down",
++	  "wait:200", "focus=112233445566", 0, false },
++	{ "S Bluetooth devices connect", "ok 7 up up ok ok bt-state:3 down down ok bt-dev:AABBCCDDEEFF,SpkMic bt-dev:112233445566 down down",
++	  "ok wait:200", "btact=connect:AABBCCDDEEFF toast=Connecting", 1, false },
++	{ "S Bluetooth devices disconnect", "ok 7 up up ok ok bt-state:3 down down ok bt-dev:AABBCCDDEEFF,SpkMic bt-peer:SpkMic down down down",
++	  "ok wait:200", "btact=disconnect toast=Disconnect_sent", 1, false },
++	{ "S Bluetooth devices the connected peer is shown", "ok 7 up up ok ok bt-state:3 down down ok bt-peer:SpkMic down down",
++	  "wait:200", "focus=Disconnect shows=SpkMic", 0, false },
++	{ "S Bluetooth devices show the module's last lines", "ok 7 up up ok ok bt-state:3 down down ok bt-log:ERROR down down down",
++	  "wait:200", "focus=ERROR", 0, false },
++	{ "S Bluetooth devices need the module ready", "ok 7 up up ok ok down down ok", "ok wait:200", "toast=Bluetooth_not_ready btact=", 1, false },
++	{ "S Bluetooth devices need the Bluetooth host port", "ok 7 up up ok down down ok", "ok wait:200", "toast=Host_port_must btact=", 1, false },
+ #endif
+ 	// Data services (Settings > Connections, the last row; set86 ARS server, set87 IP gateway, the codeplug's settings
+ 	// area): typed as the DMR ID, 0 turns the service off

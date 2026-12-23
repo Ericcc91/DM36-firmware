@@ -1,0 +1,59 @@
+diff --git a/tests/host/atmoduleTest.c b/tests/host/atmoduleTest.c
+index 596ce0d..5b8e6dd 100644
+--- a/tests/host/atmoduleTest.c
++++ b/tests/host/atmoduleTest.c
+@@ -178,6 +178,22 @@ static void buttons(void)
+ 	feed("+HFREQ:0\r\n+HFREQ:0\r\n+HFREQ:0\r\n"); assert(strcmp(s.acc, "PTT up") == 0 && s.counts.ptt == 1 && !s.ptt_down); cases++;
+ 	feed("+HFREQ:1\r\n"); assert(s.counts.ptt == 2); cases++;
+ 	feed("+HFREQ:7\r\n+HFREQ:\r\n+HFREQ:10\r\n"); assert(strcmp(s.acc, "PTT down") == 0 && s.counts.ptt == 2 && s.state == ATMODULE_IDLE); cases++;
++	// HF capture: off, the often-repeated accessory lines stay out of the log; on, each is logged once while it repeats
++	{
++		uint8_t at = s.raw_at;
++		uint16_t hf = s.hf_lines;
++		uint16_t ptt = (uint16_t)s.counts.ptt;
++		int16_t bat = s.battery;
++		feed("+HFREQ:1\r\n"); assert(s.hf_lines == (uint16_t)(hf + 1u) && s.raw_at == at); cases++;	// counted, not logged
++		s.capture = true;
++		feed("+HFREQ:5\r\n+HFREQ:5\r\n+PTTBATT:80\r\n+PTTBATT:80\r\n");
++		assert(s.hf_lines == (uint16_t)(hf + 3u) && s.raw_at == (uint8_t)((at + 2u) % 8u)); cases++;
++		assert(strcmp(s.raw[(s.raw_at + 7u) % 8u], "+PTTBATT:80") == 0 && strcmp(s.raw[(s.raw_at + 6u) % 8u], "+HFREQ:5") == 0); cases++;
++		feed("+HFREQ:1\r\n"); assert(strcmp(s.raw[(s.raw_at + 7u) % 8u], "+HFREQ:1") == 0 && s.ptt_down); cases++;	// the PTT state is untouched
++		s.capture = false;
++		s.counts.ptt = ptt;	// the accessory lines above are not part of the button counts below
++		s.battery = bat;
++	}
+ 	feed("+READY\r\n"); assert(!s.ptt_down); cases++;	// a lost link is a released button
+ 	tick(0); feed("OK\r\n+VER:test\r\n");
+ 	// a programmable button: +ADATA:00,7 and then exactly seven bytes
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index e193381..8fcf82c 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -805,6 +805,11 @@ uint8_t ui_svc_bluetooth_key(void)
+ static ui_bt_devices_t sim_btd;
+ static char sim_bt_last[40];	// the last action the screen asked for ("scan", "scan-le", "connect:<mac>", "disconnect")
+ void ui_svc_bluetooth_devices(ui_bt_devices_t *d) { *d = sim_btd; }
++void ui_svc_bluetooth_hf_capture(bool on)
++{
++	sim_btd.hf_capture = on;
++	snprintf(sim_bt_last, sizeof sim_bt_last, "hf:%u", on ? 1u : 0u);
++}
+ int ui_svc_bluetooth_audio(uint8_t seq)
+ {
+ 	if (ui_svc_setting_get(UI_SET_HOST_PORT) == 0)
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index d8a5d0f..aed39ed 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1135,6 +1135,11 @@ static const flow_t flows[] = {
+ 	{ "S Bluetooth audio test connect last", "ok 7 up up ok ok bt-state:3 down down down down down down ok down down ok down down down down down down down down down", "ok wait:200", "btact=audio:9", 1, false },
+ 	{ "S Bluetooth audio test speaker off", "ok 7 up up ok ok bt-state:3 down down down down down down ok down down ok down down down down down down down down down down down", "ok wait:200", "btact=audio:11", 1, false },
+ 	{ "S Bluetooth audio test speaker gain 31", "ok 7 up up ok ok bt-state:3 down down down down down down ok down down ok down down down down down down down down down down down down down down down", "ok wait:200", "btact=audio:15", 1, false },
++	{ "S Bluetooth HF folder opens the monitor", "ok 7 up up ok ok bt-state:3 down down down down down down down ok ", "ok", "screen=bt-hf", 1, false },
++	{ "S Bluetooth HF monitor capture switch", "ok 7 up up ok ok bt-state:3 down down down down down down down ok ok ", "ok", "btact=hf:1", 1, false },
++	{ "S Bluetooth HF monitor capture switch off again", "ok 7 up up ok ok bt-state:3 down down down down down down down ok ok ok ", "ok", "btact=hf:0", 1, false },
++	{ "S Bluetooth HF monitor link on", "ok 7 up up ok ok bt-state:3 down down down down down down down ok ok down down ", "ok wait:200", "btact=audio:0 toast=Sent", 1, false },
++	{ "S Bluetooth HF monitor ask speaker gain", "ok 7 up up ok ok bt-state:3 down down down down down down down ok ok down down down down down down ", "ok wait:200", "btact=audio:16", 1, false },
+ { "S Bluetooth audio test ask mic gain", "ok 7 up up ok ok bt-state:3 down down down down down down ok down down ok down down down down down down down down down down down down down down down down down", "ok wait:200", "btact=audio:17", 1, false },
+ 	{ "S Bluetooth mic audio row", "ok 7 up up ok ok bt-state:3 down down down down down ok", "ok", "focus=Mic_audio", 1, false },
+ 	{ "S Bluetooth mic volume row", "ok 7 up up ok ok bt-state:3 down down down down down ok down", "ok", "focus=Mic_volume", 1, false },
